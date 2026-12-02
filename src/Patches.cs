@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using TMPro;
@@ -40,8 +41,17 @@ namespace UCMB
             // ---- 受伤反馈 ----
             Patch(harmony, typeof(HearDamageSound), "Update", null, "HearDamage_Update_Postfix");
 
+            // ---- 地球实验室逃逸音乐（就是玩家听到的“警报声”）----
+            // 击杀大白褂后 EndLabScript.BeginEscapeSequence 会 StartCoroutine(MusicManager.EscapeMusic())，
+            // 这个协程自己 new 一个 AudioSource 播一段很吵的逃逸音乐（绕过了 PlaySong/StopSong，
+            // 也不在 drone 数组里，所以之前的压制逻辑都碰不到它）。
+            // 它纯粹是音频协程，跳过它不影响玩法。
+            Patch(harmony, typeof(MusicManager), "EscapeMusic", "Music_EscapeMusic_Prefix", null);
+
             // ---- MP3 播放器 ----
-            Patch(harmony, typeof(MP3Menu), "Play", null, "Mp3_Play_Postfix");
+            // 前置必须比 PlaySong 更早生效：Play() 内部顺序是 PlaySong(clip) → Exit()，
+            // 只用后置会让 PlaySong 先被当成“未映射原版音乐”挡掉。
+            Patch(harmony, typeof(MP3Menu), "Play", "Mp3_Play_Prefix", "Mp3_Play_Postfix");
             Patch(harmony, typeof(MP3Menu), "Exit", null, "Mp3_Exit_Postfix");
 
             // ---- 设置 ----
@@ -371,6 +381,28 @@ namespace UCMB
         private static bool _hearDamageResolved;
         private static bool _hearDamageWasPlaying;
 
+        // ---------------- 实验室逃逸音乐 ----------------
+        private static bool Music_EscapeMusic_Prefix()
+        {
+            try
+            {
+                MusicBoxPlugin p = P;
+                if (p == null) return true;
+                if (string.IsNullOrEmpty(p.MusicBox)) return true;   // 游戏默认：保持原版
+                if (p.Mp3Busy) return true;
+                // 直接切战斗音乐接管这一段（协程本身只做音频，跳过它不改变玩法）
+                p.PlayEvent(MusicEvent.AttackHurt, -1, "实验室逃逸（替代原版警报音乐）");
+                Log.Throttled("escape_music_skip", 10f,
+                    "跳过原版实验室逃逸音乐 MusicManager.EscapeMusic，改用战斗音乐");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                Log.Error("EscapeMusic 前处理异常（放行原版）：", ex);
+                return true;
+            }
+        }
+
         private static void HearDamage_Update_Postfix(HearDamageSound __instance)
         {
             try
@@ -393,6 +425,29 @@ namespace UCMB
         }
 
         // ---------------- MP3 播放器 ----------------
+        private static bool Mp3_Play_Prefix(MP3Menu __instance)
+        {
+            try
+            {
+                MusicBoxPlugin p = P;
+                if (p == null) return true;
+                AudioClip clip = null;
+                try
+                {
+                    int idx = __instance != null && __instance.dropdown != null
+                        ? __instance.dropdown.value : -1;
+                    List<AudioClip> clips = MP3Menu.clips;
+                    if (clips != null && idx >= 0 && idx < clips.Count) clip = clips[idx];
+                }
+                catch { }
+                // 必须在 PlaySong 之前标记，否则这首歌会被 PlaySong 前缀当成
+                // “未映射的原版音乐”直接挡掉（表现为第一次点播放没声音）。
+                p.BeginMp3(clip);
+            }
+            catch (Exception ex) { Log.Error("MP3 Play 前处理异常：", ex); }
+            return true;
+        }
+
         private static void Mp3_Play_Postfix()
         {
             try
@@ -410,7 +465,16 @@ namespace UCMB
                 MusicBoxPlugin p = P;
                 if (p != null)
                 {
+                    // MP3Menu.Play() 内部的顺序是 PlaySong → Exit()，
+                    // 所以“Exit 被调用”并不等于“玩家关掉了播放器”。
+                    // 只要那首歌还在原版音乐源上放着，就继续保持让位状态。
+                    if (p.Mp3OwnsVanillaSource())
+                    {
+                        Log.Info("MP3 播放器面板已关闭，但歌曲仍在播放：继续保持让位");
+                        return;
+                    }
                     p.MarkMp3Active(false);
+                    p.Mp3Clip = null;
                     p.ForceRetrigger = true;   // 退出播放器后立即恢复场景音乐
                 }
             }
