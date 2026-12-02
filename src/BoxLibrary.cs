@@ -216,12 +216,17 @@ namespace UCMB
             return null;
         }
 
-        /// <summary>加载音频（带缓存）。失败返回 null。</summary>
-        public AudioClip LoadClip(string path)
+        /// <summary>
+        /// 加载音频（带缓存）。失败返回 null。
+        /// <paramref name="smoothTail"/> = true 时（一次性音乐）会给裁切点补一小段淡出，
+        /// 保证“被裁短”的地方不会听起来像硬停；循环曲不能补，否则每圈都会掉一段音量。
+        /// </summary>
+        public AudioClip LoadClip(string path, bool smoothTail = false)
         {
             if (string.IsNullOrEmpty(path)) return null;
+            string cacheKey = smoothTail ? path + "|fade" : path;
             AudioClip cached;
-            if (_clipCache.TryGetValue(path, out cached) && cached != null) return cached;
+            if (_clipCache.TryGetValue(cacheKey, out cached) && cached != null) return cached;
 
             try
             {
@@ -247,8 +252,8 @@ namespace UCMB
                 }
                 // 裁掉结尾“完全无声音”的空白段：
                 // 循环曲不再每圈多静一段，一次性曲播到人声/旋律结束就停。
-                clip = TrimTailSilence(clip, path);
-                _clipCache[path] = clip;
+                clip = TrimTailSilence(clip, path, smoothTail);
+                _clipCache[cacheKey] = clip;
                 return clip;
             }
             catch (Exception ex)
@@ -330,7 +335,7 @@ namespace UCMB
         ///
         /// 任何异常都会原样返回原 clip，不影响播放。
         /// </summary>
-        private static AudioClip TrimTailSilence(AudioClip clip, string path)
+        private static AudioClip TrimTailSilence(AudioClip clip, string path, bool smoothTail)
         {
             try
             {
@@ -382,11 +387,27 @@ namespace UCMB
                 if (trimmed == null) return clip;
 
                 // 分块拷贝，避免给几分钟的曲子一次性分配几十 MB 的临时数组。
+                // smoothTail：在最后 0.35 秒加一段线性淡出，把“裁切点”变成自然收尾，
+                // 万一裁掉的那段其实还有很轻的尾音，也不会听到“啪”地硬停。
+                int fadeFrames = smoothTail ? Mathf.Min(keep, Mathf.CeilToInt(0.35f * freq)) : 0;
+                int fadeStartFrame = keep - fadeFrames;
                 for (int pos = 0; pos < keep; pos += ChunkFrames)
                 {
                     int n = Math.Min(ChunkFrames, keep - pos);
                     float[] piece = new float[n * ch];
                     if (!clip.GetData(piece, pos)) return clip;
+                    if (fadeFrames > 0)
+                    {
+                        for (int f = 0; f < n; f++)
+                        {
+                            int frame = pos + f;
+                            if (frame < fadeStartFrame) continue;
+                            float t = (frame - fadeStartFrame) / (float)fadeFrames;   // 0 → 1
+                            float g = 1f - Mathf.Clamp01(t);
+                            int b = f * ch;
+                            for (int c = 0; c < ch; c++) piece[b + c] *= g;
+                        }
+                    }
                     if (!trimmed.SetData(piece, pos)) return clip;
                 }
 
