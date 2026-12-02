@@ -5,7 +5,7 @@
     [Parameter(Mandatory=$true)][string]$Name,
     [string]$Owner = 'nightblade0351',
     [string]$Repo  = 'UnknownCasualtiesMusicBox',
-    [string]$Proxy = 'http://127.0.0.1:7897',
+    [string]$Proxy = '',
     [string]$LogPath = ''
 )
 
@@ -27,7 +27,9 @@ for ($i = 1; $i -le 5 -and -not $ok; $i++) {
     $req.Accept = 'application/vnd.github+json'
     $req.ContentType = 'application/zip'
     $req.ContentLength = $bytes.Length
-    $req.Proxy = New-Object System.Net.WebProxy($Proxy)
+    # 代理可选：留空则直连（Clash 没开时用直连）
+    if ([string]::IsNullOrWhiteSpace($Proxy)) { $req.Proxy = $null }
+    else { $req.Proxy = New-Object System.Net.WebProxy($Proxy) }
     $req.Timeout = 1800000
     $req.ReadWriteTimeout = 1800000
     try {
