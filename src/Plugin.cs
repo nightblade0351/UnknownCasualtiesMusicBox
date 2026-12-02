@@ -15,7 +15,7 @@ namespace UCMB
     {
         public const string PluginGuid = "com.everywhere.unknowncasualties.musicbox";
         public const string PluginName = "UnknownCasualtiesMusicBox";
-        public const string PluginVersion = "1.3.3";
+        public const string PluginVersion = "1.3.4";
         public const string CUCoreGuid = "net.cucorelib";
 
         internal const string ModIdPrefix = "ucmb.";
@@ -245,10 +245,47 @@ namespace UCMB
         internal bool Mp3Active;
         private float _mp3ActiveAt;
 
+        /// <summary>MP3 播放器当前正在放的那首歌（用于认出“原版音乐源上放的是玩家的歌”）。</summary>
+        internal AudioClip Mp3Clip;
+
         internal void MarkMp3Active(bool active)
         {
             Mp3Active = active;
             if (active) _mp3ActiveAt = Time.unscaledTime;
+        }
+
+        /// <summary>
+        /// MP3 播放器开始播放：本模组整体让位。
+        /// 玩家的歌是走 MusicManager.PlaySong 播在原版音乐源上的，之前会被
+        /// “接管时淡出原版音乐 / 暂停时压长音源”当成原版 BGM 处理掉，
+        /// 结果就是按暂停后歌被我们顶掉、暂停结束后也回不来。
+        /// </summary>
+        internal void BeginMp3(AudioClip clip)
+        {
+            try
+            {
+                Mp3Clip = clip;
+                MarkMp3Active(true);
+                if (Engine != null) Engine.FadeOutAll(null);
+                _currentEvent = null;
+                _currentIsOneShot = false;
+                Log.Info("MP3 播放器开始播放（" + (clip == null ? "未知曲目" : clip.name)
+                    + "）：音乐盒让位，不再覆盖原版音乐源");
+            }
+            catch (Exception ex) { Log.Warn("处理 MP3 播放让位失败：" + ex.Message); }
+        }
+
+        /// <summary>原版音乐源上当前放的这首歌是否就是 MP3 播放器的歌。</summary>
+        internal bool Mp3OwnsVanillaSource()
+        {
+            try
+            {
+                if (!Mp3Busy) return false;
+                AudioSource src = VanillaMusicSource();
+                if (src == null || Mp3Clip == null) return false;
+                return src.clip == Mp3Clip;
+            }
+            catch { return false; }
         }
 
         /// <summary>
@@ -786,6 +823,7 @@ namespace UCMB
                 EnsureHost();
                 if (Library == null || Engine == null) return;
                 if (string.IsNullOrEmpty(_box)) return;
+                if (Mp3Busy) return;                  // 玩家在用 MP3 播放器：不抢
                 if (Engine.IsTagPlaying(TagOf(ev))) return;
                 PlayEvent(ev, 0, reason);
             }
@@ -799,11 +837,8 @@ namespace UCMB
                 EnsureHost();
                 if (Library == null || Engine == null) return false;
                 if (string.IsNullOrEmpty(_box)) return false;
-                if (Mp3Busy && Mp3Suppressible(ev))
-                {
-                    Log.Throttled("mp3_busy_" + ev, 5f, "MP3 播放器占用中，跳过事件 " + ev + "（" + reason + "）");
-                    return false;
-                }
+                // 玩家在用 MP3 播放器：整个模组让位，绝不能把歌顶掉或淡出
+                if (Mp3Busy) return false;
 
                 EventDef def = EventDef.Get(ev);
                 if (def == null) return false;
@@ -887,7 +922,8 @@ namespace UCMB
                     }
                     if (path == null) { Library.LogMissingOnce(_box, def.Files[0], why); return false; }
                 }
-                AudioClip clip = Library.LoadClip(path);
+                // 一次性音乐给裁切点补淡出；循环曲不能补（否则每圈都会掉音量）
+                AudioClip clip = Library.LoadClip(path, !def.Loop);
                 if (clip == null) return false;
 
                 EnsureMixerGroup();
@@ -994,6 +1030,19 @@ namespace UCMB
                 TrackLoadingEdge();
                 TrackWorldEdge();
                 SuppressVanillaMenuMusic();
+
+                // MP3 播放器占用期间：不跑状态机。否则暂停/进图这些事件会把
+                // 玩家的歌当成“原版 BGM”淡出掉（歌被顶掉且再也不会回来）。
+                if (Mp3Busy)
+                {
+                    if (_currentEvent.HasValue)
+                    {
+                        Engine.FadeOutAll(null);
+                        _currentEvent = null;
+                        _currentIsOneShot = false;
+                    }
+                    return;
+                }
 
 #if SELFTEST
                 DiagState();
@@ -1373,6 +1422,7 @@ namespace UCMB
         // 进入暂停时把场景里所有“非本模组、且时长>5秒”的音源缓存下来，逐帧压 0，
         // 短音效（UI 点击等）不受影响。
         private List<AudioSource> _pauseSources;
+        private List<float> _pauseVolumes;
         private float _pauseRescanAt;
         private bool _pauseActive;
         private float _pauseFade = 1f;
@@ -1474,6 +1524,7 @@ namespace UCMB
             try
             {
                 _pauseSources = new List<AudioSource>();
+                _pauseVolumes = new List<float>();
                 AudioSource[] all = UnityEngine.Object.FindObjectsOfType<AudioSource>();
                 System.Text.StringBuilder sb = log ? new System.Text.StringBuilder() : null;
                 for (int i = 0; i < all.Length; i++)
@@ -1482,7 +1533,10 @@ namespace UCMB
                     if (s == null || s.clip == null) continue;
                     if (s.clip.length < 1.5f) continue;    // 过滤枪声/点击等短音效
                     if (IsOurSource(s)) continue;
+                    // MP3 播放器的歌也在原版音乐源上：压它等于把玩家的歌弄没了
+                    if (Mp3OwnsVanillaSource() && s == VanillaMusicSource()) continue;
                     _pauseSources.Add(s);
+                    _pauseVolumes.Add(s.volume);
                     if (sb != null && _pauseSources.Count <= 10)
                         sb.Append("\n    ").Append(PathOf(s.transform))
                           .Append(" len=").Append(s.clip.length.ToString("F1"))
@@ -1528,8 +1582,11 @@ namespace UCMB
                     continue;
                 }
                 s.mute = false;
-                // 原版每帧会重设音量，这里做“乘系数”，所以不会累积衰减
-                if (s.isPlaying) s.volume = s.volume * f;
+                // 用“暂停开始时记录的原音量 × 系数”，而不是 s.volume * f：
+                // 后者对那些“只设置一次音量”的音源（MP3 播放器、部分环境音）会
+                // 每帧累积衰减，暂停结束后变成 0，听起来就是“歌被顶掉且再也不响”。
+                float baseVol = i < _pauseVolumes.Count ? _pauseVolumes[i] : 1f;
+                s.volume = baseVol * f;
             }
             if (!_pauseActive && f >= 0.999f) { ClearPauseSources(); return; }
 
@@ -1553,6 +1610,7 @@ namespace UCMB
                 }
             }
             _pauseSources = null;
+            _pauseVolumes = null;
         }
 
         private static bool IsOurSource(AudioSource s)
@@ -1605,6 +1663,8 @@ namespace UCMB
                     src = "疼痛骤增(pain=" + b.averagePain.ToString("F1") + ")";
                 else if (WorldGeneration.world.earthquakeIntensity > 0.05f)
                     src = "地震(" + WorldGeneration.world.earthquakeIntensity.ToString("F2") + ")";
+                else if (InLabEscape())
+                    src = "实验室逃逸（替代原版警报音乐）";
 
                 if (src != null)
                 {
@@ -1620,6 +1680,21 @@ namespace UCMB
         }
 
         private float _hurtHoldUntil = -999f;
+
+        /// <summary>
+        /// 地球实验室（大白褂被杀之后）进入逃逸流程：原版会放一段很吵的“警报”音乐，
+        /// 这段时间战斗音乐要常驻，不管还有没有敌人在打你。
+        /// </summary>
+        private static bool InLabEscape()
+        {
+            try
+            {
+                EndLabScript lab = EndLabScript.instance;
+                return lab != null && lab.doingEscape;
+            }
+            catch { return false; }
+        }
+
 
         private static bool IsTrading()
         {
