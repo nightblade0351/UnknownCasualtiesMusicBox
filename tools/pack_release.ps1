@@ -87,17 +87,29 @@ Write-Host ("noaudio -> " + $noaudio + "  " + (Get-Item $noaudio).Length)
 # ---------- 2. 音乐包分卷 ----------
 # 沿用上一版分组（从 dist 里已有的旧分卷读出来）；读不到就按名字排序平均分。
 $groups = @{}
-$oldParts = Get-ChildItem -Path $dist -Filter '*_musicpacks_part*.zip' | Sort-Object Name
-if ($oldParts.Count -gt 0 -and $oldParts[0].Name -notlike "*$Version*") {
-    $n = 0
-    foreach ($z in $oldParts) {
-        $n++
+# 只参考“上一个版本”的分卷，绝不能把本版本刚生成的包也读进来（否则分组会错乱成 part7..12）
+$oldParts = @(Get-ChildItem -Path $dist -Filter '*_musicpacks_part*.zip' |
+    Where-Object { $_.Name -notlike "*_v$Version" + "_*" })
+if ($oldParts.Count -gt 0) {
+    $vers = @($oldParts | ForEach-Object {
+        if ($_.Name -match '_v([\d\.]+)_') { [version]$Matches[1] } }) | Sort-Object -Unique
+    if ($vers.Count -gt 0) {
+        $keep = $vers[$vers.Count - 1]
+        $oldParts = @($oldParts | Where-Object { $_.Name -like "*_v$keep_*" })
+    }
+}
+if ($oldParts.Count -gt 0) {
+    foreach ($z in ($oldParts | Sort-Object Name)) {
+        $n = 0
+        if ($z.Name -match '_part(\d+)\.zip$') { $n = [int]$Matches[1] }
+        if ($n -le 0) { continue }
         $zip = [IO.Compression.ZipFile]::OpenRead($z.FullName)
-        $boxes = $zip.Entries | ForEach-Object { ($_.FullName -split '\\')[4] } | Sort-Object -Unique | Where-Object { $_ }
+        $boxes = $zip.Entries | ForEach-Object { ($_.FullName -split '\\')[4] } |
+            Sort-Object -Unique | Where-Object { $_ -and $_ -ne '音乐包说明.txt' -and $_ -ne 'README.md' }
         $zip.Dispose()
         $groups[$n] = @($boxes)
     }
-    Write-Host ("沿用 v1.3.2 分组，共 " + $groups.Count + " 卷")
+    Write-Host ("沿用上一版分组，共 " + $groups.Count + " 卷")
 }
 else {
     $boxes = Get-ChildItem -Path $GameData -Directory | Sort-Object Name | ForEach-Object { $_.Name }
