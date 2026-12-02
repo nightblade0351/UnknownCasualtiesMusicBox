@@ -26,7 +26,7 @@ namespace UCMB
         internal const float FadeSeconds = 1.5f;
         /// <summary>新音乐淡入时长（秒）。太长会显得迟滞，太短会“砰”地一下进来。</summary>
         internal const float FadeInSeconds = 1.5f;
-        private const int MaxVoices = 8;
+        private const int MaxVoices = 12;
 
         private readonly Transform _parent;
         private readonly List<Voice> _voices = new List<Voice>();
@@ -284,17 +284,35 @@ namespace UCMB
             int guard = 0;
             while (_voices.Count > MaxVoices && guard++ < 32)
             {
+                // 优先回收“已经在淡出且几乎听不见”的声部；
+                // 绝不为了腾位置去硬停一个还在响的音乐——那听起来就是“突然硬停”。
                 int idx = -1;
                 for (int i = 0; i < _voices.Count; i++)
                 {
-                    if (_voices[i].FadingOut) { idx = i; break; }
+                    Voice v = _voices[i];
+                    if (v.FadingOut && v.Logical <= 0.02f) { idx = i; break; }
                 }
-                if (idx < 0) idx = 0;
-                Voice v = _voices[idx];
-                if (v.Source != null)
+                if (idx < 0)
                 {
-                    SafeStop(v.Source);
-                    UnityEngine.Object.Destroy(v.Source.gameObject);
+                    // 没有可回收的：把最早创建的那个改成“极速淡出”（0.15 秒），
+                    // 而不是 SafeStop。下一帧起它就会被正常淡出回收。
+                    Voice oldest = null;
+                    for (int i = 0; i < _voices.Count; i++)
+                    {
+                        Voice v = _voices[i];
+                        if (v.FadingOut) continue;
+                        if (oldest == null || v.Logical > oldest.Logical) oldest = v;
+                    }
+                    if (oldest == null) return;      // 全都在淡出：让它们自己走完
+                    BeginFadeOut(oldest);
+                    oldest.Speed = Mathf.Max(oldest.Speed, Mathf.Max(oldest.Logical, 0.001f) / 0.15f);
+                    return;
+                }
+                Voice dead = _voices[idx];
+                if (dead.Source != null)
+                {
+                    SafeStop(dead.Source);
+                    UnityEngine.Object.Destroy(dead.Source.gameObject);
                 }
                 _voices.RemoveAt(idx);
             }
