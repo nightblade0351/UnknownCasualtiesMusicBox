@@ -15,7 +15,7 @@ namespace UCMB
     {
         public const string PluginGuid = "com.everywhere.unknowncasualties.musicbox";
         public const string PluginName = "UnknownCasualtiesMusicBox";
-        public const string PluginVersion = "1.3.4";
+        public const string PluginVersion = "1.3.5";
         public const string CUCoreGuid = "net.cucorelib";
 
         internal const string ModIdPrefix = "ucmb.";
@@ -260,20 +260,40 @@ namespace UCMB
         /// “接管时淡出原版音乐 / 暂停时压长音源”当成原版 BGM 处理掉，
         /// 结果就是按暂停后歌被我们顶掉、暂停结束后也回不来。
         /// </summary>
-        internal void BeginMp3(AudioClip clip)
+        internal void BeginMp3Request()
         {
             try
             {
-                Mp3Clip = clip;
+                Mp3RequestAt = Time.unscaledTime;
                 MarkMp3Active(true);
                 if (Engine != null) Engine.FadeOutAll(null);
                 _currentEvent = null;
                 _currentIsOneShot = false;
-                Log.Info("MP3 播放器开始播放（" + (clip == null ? "未知曲目" : clip.name)
-                    + "）：音乐盒让位，不再覆盖原版音乐源");
             }
             catch (Exception ex) { Log.Warn("处理 MP3 播放让位失败：" + ex.Message); }
         }
+
+        /// <summary>
+        /// PlaySong 已经执行完：直接把“原版音乐源上真正的那个 clip”当作玩家的歌。
+        /// 不依赖 MP3Menu.clips[dropdown.value] 的下标（那个索引和下拉列表未必一一对应，
+        /// 之前就是因此认错歌，导致让位失效、音乐盒音乐盖到玩家自己的歌上）。
+        /// </summary>
+        internal void AdoptMp3Clip()
+        {
+            try
+            {
+                AudioSource src = VanillaMusicSource();
+                if (src == null || src.clip == null) return;
+                Mp3Clip = src.clip;
+                _mp3AdoptAt = Time.unscaledTime;
+                MarkMp3Active(true);
+                Log.Info("MP3 播放器开始播放：" + Mp3Clip.name + "（音乐盒让位）");
+            }
+            catch (Exception ex) { Log.Warn("识别 MP3 曲目失败：" + ex.Message); }
+        }
+
+        /// <summary>MP3Menu.Play 触发的时刻（用来区分“Play 内部调用的 Exit”和“玩家真的关掉播放器”）。</summary>
+        internal float Mp3RequestAt = -999f;
 
         /// <summary>原版音乐源上当前放的这首歌是否就是 MP3 播放器的歌。</summary>
         internal bool Mp3OwnsVanillaSource()
@@ -288,13 +308,192 @@ namespace UCMB
             catch { return false; }
         }
 
+        private bool _mp3WasPaused;
+        private float _mp3ResumeTime;
+        private float _mp3EndedSince = -1f;
+        private float _mp3AdoptAt;
+        private float _mp3PauseStart;
+
+        /// <summary>
+        /// 暂停 / 继续游戏时保住玩家的 MP3 歌曲。
+        ///
+        /// 原版暂停会把音乐源停掉（或者被我们的压制逻辑压掉），而恢复后没有任何代码
+        /// 会把它重新 Play 起来——表现就是“点继续游戏后歌没了”。
+        /// 这里在暂停瞬间记住播放进度，解除暂停时如果发现音源停了就接着放。
+        ///
+        /// 同时负责“歌播完了就交还控制权”：歌一旦自然结束（音源停了且已经放到末尾，
+        /// 或原版把 clip 清空了），立刻清掉 MP3 占用状态。
+        /// 否则 Mp3Busy 会一直为 true（最长 20 分钟），暂停音乐、战斗音乐全都放不出来。
+        /// </summary>
+        private void UpdateMp3KeepAlive()
+        {
+            try
+            {
+                bool paused = IsPaused();
+                AudioSource src = VanillaMusicSource();
+                if (Mp3Clip == null)
+                {
+                    // 不是原版 MP3 菜单，而是联机模组的播放器道具：只管别让它被暂停弄没声
+                    KeepItemMp3Alive(paused);
+                    _mp3WasPaused = paused;
+                    return;
+                }
+                if (src == null) { _mp3WasPaused = paused; return; }
+
+                if (paused && !_mp3WasPaused)
+                {
+                    _mp3ResumeTime = src.clip == Mp3Clip ? src.time : 0f;
+                    _mp3PauseStart = Time.unscaledTime;
+                    _mp3WasPaused = true;
+                    return;                       // 暂停期间不做“播完”判定
+                }
+                if (paused) { _mp3WasPaused = true; return; }
+
+                if (_mp3WasPaused)
+                {
+                    _mp3WasPaused = false;
+                    // 暂停的时间不算进“播放时长”，否则暂停久了会被误判成播完
+                    _mp3AdoptAt += Mathf.Max(0f, Time.unscaledTime - _mp3PauseStart);
+                    float len0 = Mp3Clip.length;
+                    // 暂停期间歌已经放到结尾：直接交还控制权，不要从头再放一遍
+                    if (_mp3ResumeTime >= len0 - 1.5f)
+                    {
+                        FinishMp3("歌曲在暂停期间已经放完");
+                        return;
+                    }
+                    if (!src.isPlaying)
+                    {
+                        if (src.clip != Mp3Clip) src.clip = Mp3Clip;
+                        float len = Mp3Clip.length;
+                        src.time = Mathf.Clamp(_mp3ResumeTime, 0f, Mathf.Max(0f, len - 0.05f));
+                        src.Play();
+                        Log.Info("继续游戏：恢复 MP3 播放器歌曲 " + Mp3Clip.name
+                            + "（从 " + _mp3ResumeTime.ToString("F1") + "s 接着放）");
+                    }
+                    return;
+                }
+
+                // 没在暂停：判断歌是不是已经自然播完
+                bool same = src.clip == Mp3Clip;
+                if (src.isPlaying && same) { _mp3EndedSince = -1f; return; }
+
+                // 兜底：有的曲子时长读取不准/自带淡出尾巴，按累计播放时长也收一次
+                if (Time.unscaledTime - _mp3AdoptAt > Mp3Clip.length + 5f)
+                {
+                    FinishMp3("播放时长已超过曲目长度");
+                    return;
+                }
+
+                bool finished = !same || src.time >= Mp3Clip.length - 0.75f;
+                if (!finished) { _mp3EndedSince = -1f; return; }
+
+                if (_mp3EndedSince < 0f) _mp3EndedSince = Time.unscaledTime;
+                if (Time.unscaledTime - _mp3EndedSince < 0.5f) return;
+                FinishMp3("歌曲已播放结束");
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 联机模组 MP3 播放器道具的“暂停不丢歌”保护：
+        /// 暂停时记下位置，解除暂停后若音源被停掉就接着放。
+        /// </summary>
+        private void KeepItemMp3Alive(bool paused)
+        {
+            try
+            {
+                AudioSource s = _mp3ItemSource;
+                if (s == null || s.clip == null) { _mp3ItemWasPlaying = false; return; }
+                if (paused)
+                {
+                    _mp3ItemWasPlaying = s.isPlaying;
+                    if (s.isPlaying) _mp3ItemResumeTime = s.time;
+                    return;
+                }
+                if (!_mp3ItemWasPlaying) return;
+                if (s.isPlaying) return;
+                float len = s.clip.length;
+                if (s.time <= 0.05f || s.time >= len - 1.0f) return;   // 已经播完/还没开始，别硬续
+                s.Play();
+                Log.Info("继续游戏：恢复联机模组 MP3 播放器道具的歌曲（从 "
+                    + s.time.ToString("F1") + "s 接着放）");
+            }
+            catch { }
+        }
+
+        /// <summary>MP3 歌曲结束：清掉占用状态，把控制权交回音乐盒（下一帧 ForceRetrigger 会立刻接管）。</summary>
+        private void FinishMp3(string reason)
+        {
+            if (!Mp3Active && Mp3Clip == null) return;
+            Log.Info("MP3 播放器让位结束（" + reason + "）：音乐盒恢复接管");
+            MarkMp3Active(false);
+            Mp3Clip = null;
+            _mp3EndedSince = -1f;
+            _mp3WasPaused = false;
+            ForceRetrigger = true;
+        }
+
         /// <summary>
         /// MP3 播放器是否仍在占用。加 20 分钟上限：万一 Exit 没被调用（切场景、异常退出），
         /// 不能让它永久压制 in_map / waiting_map。
         /// </summary>
         internal bool Mp3Busy
         {
-            get { return Mp3Active && Time.unscaledTime - _mp3ActiveAt < 1200f; }
+            get
+            {
+                if (Mp3Active && Time.unscaledTime - _mp3ActiveAt < 1200f) return true;
+                // 联机模组的 MP3 播放器道具：音源挂在名为 "mp3play" 的 GameObject 上，
+                // 不走原版 MP3Menu，必须单独探测（否则暂停音乐会把它顶掉）。
+                return Mp3ItemPlaying();
+            }
+        }
+
+        private AudioSource _mp3ItemSource;
+        private float _mp3ItemScanAt;
+        private float _mp3ItemResumeTime;
+        private bool _mp3ItemWasPlaying;
+
+        /// <summary>联机模组 MP3 播放器道具是否正在出声。</summary>
+        internal bool Mp3ItemPlaying()
+        {
+            try
+            {
+                if (_mp3ItemSource != null && _mp3ItemSource.isPlaying) return true;
+                if (Time.unscaledTime < _mp3ItemScanAt) return false;
+                // 0.15 秒扫一次：道具是暂停瞬间才刚开始放的，扫太慢会让 suspend 抢在前面响一下
+                _mp3ItemScanAt = Time.unscaledTime + 0.15f;
+                AudioSource[] all = UnityEngine.Object.FindObjectsOfType<AudioSource>();
+                for (int i = 0; i < all.Length; i++)
+                {
+                    if (!IsMp3ItemSource(all[i])) continue;
+                    if (!all[i].isPlaying) continue;
+                    if (_mp3ItemSource != all[i])
+                    {
+                        _mp3ItemSource = all[i];
+                        Log.Info("检测到联机模组的 MP3 播放器道具在播放（" + PathOf(all[i].transform)
+                            + "）：音乐盒让位");
+                    }
+                    return true;
+                }
+                return false;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>识别 MP3 播放器道具的音源：GameObject 名或 clip 名里带 mp3play。</summary>
+        internal static bool IsMp3ItemSource(AudioSource s)
+        {
+            if (s == null || s.clip == null) return false;
+            try
+            {
+                string n = s.gameObject != null ? s.gameObject.name : null;
+                if (!string.IsNullOrEmpty(n) && n.IndexOf("mp3play", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+                string c = s.clip.name;
+                return !string.IsNullOrEmpty(c)
+                    && c.IndexOf("mp3play", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch { return false; }
         }
         internal bool PatchingFailed;
         internal bool FallbackMuteMode;
@@ -837,7 +1036,8 @@ namespace UCMB
                 EnsureHost();
                 if (Library == null || Engine == null) return false;
                 if (string.IsNullOrEmpty(_box)) return false;
-                // 玩家在用 MP3 播放器：整个模组让位，绝不能把歌顶掉或淡出
+                // 玩家在用 MP3 播放器：只放玩家自己的歌，本模组完全让位
+                // （包括暂停音乐在内，任何事件都不播）。
                 if (Mp3Busy) return false;
 
                 EventDef def = EventDef.Get(ev);
@@ -959,8 +1159,9 @@ namespace UCMB
                 }
                 if (ev == MusicEvent.Suspend) OnEnterSuspend();
 
-                // 世界内接管：原版音乐 3 秒淡出后停止（不硬切），避免与原版层 BGM 叠加
-                if (InWorld()) FadeOutVanillaMusic();
+                // 世界内接管：原版音乐 3 秒淡出后停止（不硬切），避免与原版层 BGM 叠加。
+                // MP3 播放器占用时绝不淡出原版音源——那正是玩家自己的歌。
+                if (InWorld() && !Mp3Busy) FadeOutVanillaMusic();
 
                 // 菜单类事件接管后停掉原版菜单音乐，避免叠加
                 if (ev == MusicEvent.Hall || ev == MusicEvent.ChoosePart)
@@ -1035,7 +1236,9 @@ namespace UCMB
                 // 玩家的歌当成“原版 BGM”淡出掉（歌被顶掉且再也不会回来）。
                 if (Mp3Busy)
                 {
-                    if (_currentEvent.HasValue)
+                    UpdateMp3KeepAlive();
+                    // MP3 播放器播放期间“只放歌”：连暂停音乐也不播，避免两条音轨叠在一起。
+                    if (_currentEvent.HasValue || _currentIsOneShot)
                     {
                         Engine.FadeOutAll(null);
                         _currentEvent = null;
@@ -1370,7 +1573,11 @@ namespace UCMB
                 if (PauseHandler.main == null) return false;
                 if (WorldGeneration.world == null) return false;   // 菜单场景无真暂停
                 // 必须真的进入暂停（淡入完成），避免暂停动画中途或状态残留导致暂停音乐误播
-                if (PauseHandler.main.isPaused && PauseHandler.main.pauseProgress > 0.1f) return true;
+                // 注意：一旦 suspend 已经在放，就不再要求 pauseProgress，
+                // 否则进度值抖一下就会判定成“没暂停”→ 音乐淡出 → 又重播（听感是“抖一下”）。
+                if (PauseHandler.main.isPaused
+                    && (PauseHandler.main.pauseProgress > 0.1f
+                        || (Instance != null && Instance.IsPauseMusicActive()))) return true;
 
                 // 打开设置页时，暂停本身没被解除；这里要让“暂停音乐”继续播，
                 // 否则一进设置页就会判定成“不在暂停”，suspend 被淡出（表现为点设置后音乐停）。
@@ -1385,7 +1592,7 @@ namespace UCMB
         internal bool IsPauseMusicActive()
         {
             return _currentEvent.HasValue && _currentEvent.Value == MusicEvent.Suspend
-                && Engine != null && Engine.IsTagPlaying(TagOf(MusicEvent.Suspend));
+                && Engine != null && Engine.IsTagInUse(TagOf(MusicEvent.Suspend));
         }
 
         /// <summary>暂停音乐正在播：此时主音源也必须压到 0，避免与原版残留 BGM 叠加。</summary>
@@ -1507,7 +1714,8 @@ namespace UCMB
 
         internal void OnEnterSuspend()
         {
-            CollectPauseSources(true);
+            // 只在“这次暂停第一次收集”时打印完整列表，避免抖动时反复刷屏
+            CollectPauseSources(_pauseSources == null);
             _pauseActive = true;
             _pauseFade = 1f;                    // 从当前音量开始淡出，避免硬切
             _pauseRescanAt = Time.unscaledTime + 0.5f;
@@ -1523,8 +1731,15 @@ namespace UCMB
         {
             try
             {
-                _pauseSources = new List<AudioSource>();
-                _pauseVolumes = new List<float>();
+                // 重扫时不能覆盖已记录的音量：那会把“已经被我们压小的音量”当成新的基准，
+                // 暂停结束后恢复回去的还是小的，反复几次就永久变小
+                // （联机语音“越听越小”就是这么来的）。
+                bool first = _pauseSources == null;
+                if (first)
+                {
+                    _pauseSources = new List<AudioSource>();
+                    _pauseVolumes = new List<float>();
+                }
                 AudioSource[] all = UnityEngine.Object.FindObjectsOfType<AudioSource>();
                 System.Text.StringBuilder sb = log ? new System.Text.StringBuilder() : null;
                 for (int i = 0; i < all.Length; i++)
@@ -1535,6 +1750,20 @@ namespace UCMB
                     if (IsOurSource(s)) continue;
                     // MP3 播放器的歌也在原版音乐源上：压它等于把玩家的歌弄没了
                     if (Mp3OwnsVanillaSource() && s == VanillaMusicSource()) continue;
+                    // 联机模组 MP3 播放器道具的音源：绝对不能压，否则暂停后歌就没了
+                    if (IsMp3ItemSource(s)) continue;
+                    // 联机语音：3D 定位音源 / 名字带 voice 的一律不碰，
+                    // 否则压过一次就再也回不到原音量（表现为队友声音越来越小）。
+                    if (IsVoiceLike(s)) continue;
+                    if (!first)
+                    {
+                        bool known = false;
+                        for (int k = 0; k < _pauseSources.Count; k++)
+                        {
+                            if (_pauseSources[k] == s) { known = true; break; }
+                        }
+                        if (known) continue;               // 保留最初的基准音量
+                    }
                     _pauseSources.Add(s);
                     _pauseVolumes.Add(s.volume);
                     if (sb != null && _pauseSources.Count <= 10)
@@ -1542,12 +1771,32 @@ namespace UCMB
                           .Append(" len=").Append(s.clip.length.ToString("F1"))
                           .Append(" loop=").Append(s.loop)
                           .Append(" vol=").Append(s.volume.ToString("F2"))
+                          .Append(" 3d=").Append(s.spatialBlend.ToString("F2"))
                           .Append(" play=").Append(s.isPlaying);
                 }
                 if (log)
                     Log.Info("暂停：已锁定 " + _pauseSources.Count + " 条原版长音源" + (sb == null ? "" : sb.ToString()));
             }
             catch (Exception ex) { Log.Warn("收集暂停音源失败：" + ex.Message); }
+        }
+
+        /// <summary>
+        /// 是否像“玩家语音”：语音通常是 3D 定位音源，或者是名字里带 voice/mic/chat 的对象。
+        /// 这类音源一旦被我们压过音量就再也调不回来（脚本不会每帧重设），
+        /// 表现就是联机队友的麦克风声音越来越小，所以一律不碰。
+        /// </summary>
+        private static bool IsVoiceLike(AudioSource s)
+        {
+            try
+            {
+                if (s.spatialBlend > 0.5f) return true;      // 明显的 3D 定位音（语音/怪物脚步等）
+                string n = PathOf(s.transform);
+                if (string.IsNullOrEmpty(n)) return false;
+                string low = n.ToLowerInvariant();
+                return low.Contains("voice") || low.Contains("mic") || low.Contains("chat")
+                    || low.Contains("speaker") || low.Contains("remoteplayer");
+            }
+            catch { return false; }
         }
 
         private static string PathOf(Transform t)
@@ -1586,7 +1835,7 @@ namespace UCMB
                 // 后者对那些“只设置一次音量”的音源（MP3 播放器、部分环境音）会
                 // 每帧累积衰减，暂停结束后变成 0，听起来就是“歌被顶掉且再也不响”。
                 float baseVol = i < _pauseVolumes.Count ? _pauseVolumes[i] : 1f;
-                s.volume = baseVol * f;
+                if (baseVol > 0.001f) s.volume = baseVol * f;   // 基准本来就是 0 的别去写
             }
             if (!_pauseActive && f >= 0.999f) { ClearPauseSources(); return; }
 
@@ -1607,6 +1856,9 @@ namespace UCMB
                 {
                     AudioSource s = _pauseSources[i];
                     if (s != null) s.mute = false;
+                    // 还原到最初的基准音量，避免中途取消暂停时留下一个被压小的值
+                    if (s != null && i < _pauseVolumes.Count && _pauseVolumes[i] > 0.001f)
+                        s.volume = _pauseVolumes[i];
                 }
             }
             _pauseSources = null;
