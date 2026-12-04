@@ -204,6 +204,22 @@ namespace UCMB
             return false;
         }
 
+        /// <summary>
+        /// 某个 tag 是否还有声部存在（**包含正在淡出的**）。
+        /// 用于暂停判定：suspend 在淡出时 IsTagPlaying 已经是 false，
+        /// 只按它判断会让“暂停中”瞬间变成“没暂停”，于是 suspend 停了又被重播（抖一下）。
+        /// </summary>
+        internal bool IsTagInUse(string tag)
+        {
+            for (int i = 0; i < _voices.Count; i++)
+            {
+                Voice v = _voices[i];
+                if (v.Tag != tag) continue;
+                if (v.Source != null && v.Source.isPlaying) return true;
+            }
+            return false;
+        }
+
         internal void SetVolumeForTag(string tag, float volume)
         {
             for (int i = 0; i < _voices.Count; i++)
