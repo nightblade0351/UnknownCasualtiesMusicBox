@@ -348,6 +348,12 @@ namespace UCMB
                 if (p == null) return;
                 AudioSource src = MusicBoxPlugin.VanillaMusicSource();
                 if (src == null) return;
+                // MP3 播放器的歌就放在这个音源上：一律不许淡出/压 0，否则玩家的歌会被吃掉
+                if (p.Mp3OwnsVanillaSource())
+                {
+                    p.DuckVanillaDrones();
+                    return;
+                }
                 if (p.VanillaFading)
                 {
                     float m = p.StepVanillaFade();
@@ -431,18 +437,9 @@ namespace UCMB
             {
                 MusicBoxPlugin p = P;
                 if (p == null) return true;
-                AudioClip clip = null;
-                try
-                {
-                    int idx = __instance != null && __instance.dropdown != null
-                        ? __instance.dropdown.value : -1;
-                    List<AudioClip> clips = MP3Menu.clips;
-                    if (clips != null && idx >= 0 && idx < clips.Count) clip = clips[idx];
-                }
-                catch { }
                 // 必须在 PlaySong 之前标记，否则这首歌会被 PlaySong 前缀当成
                 // “未映射的原版音乐”直接挡掉（表现为第一次点播放没声音）。
-                p.BeginMp3(clip);
+                p.BeginMp3Request();
             }
             catch (Exception ex) { Log.Error("MP3 Play 前处理异常：", ex); }
             return true;
@@ -453,7 +450,10 @@ namespace UCMB
             try
             {
                 MusicBoxPlugin p = P;
-                if (p != null) p.MarkMp3Active(true);
+                // PlaySong 已经跑完，此时原版音乐源上的 clip 就是真正在放的那首。
+                // 不再用 MP3Menu.clips[dropdown.value] 去猜（下拉索引和列表未必对应，
+                // 猜错就会让位失效、音乐盒音乐盖在玩家自己的歌上面）。
+                if (p != null) p.AdoptMp3Clip();
             }
             catch (Exception ex) { Log.Error("MP3 Play 后处理异常：", ex); }
         }
@@ -467,6 +467,8 @@ namespace UCMB
                 {
                     // MP3Menu.Play() 内部的顺序是 PlaySong → Exit()，
                     // 所以“Exit 被调用”并不等于“玩家关掉了播放器”。
+                    // Play 刚触发 1.5 秒内的 Exit 一律当作播放流程的一部分。
+                    if (Time.unscaledTime - p.Mp3RequestAt < 1.5f) return;
                     // 只要那首歌还在原版音乐源上放着，就继续保持让位状态。
                     if (p.Mp3OwnsVanillaSource())
                     {
