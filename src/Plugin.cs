@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -15,7 +15,7 @@ namespace UCMB
     {
         public const string PluginGuid = "com.everywhere.unknowncasualties.musicbox";
         public const string PluginName = "UnknownCasualtiesMusicBox";
-        public const string PluginVersion = "1.3.5";
+        public const string PluginVersion = "1.3.6";
         public const string CUCoreGuid = "net.cucorelib";
 
         internal const string ModIdPrefix = "ucmb.";
@@ -1069,7 +1069,11 @@ namespace UCMB
                     //   waiting_map_1        = 第一层专属，固定这一首
                     //   waiting_map_2..N     = 第二层及以后的随机池，每次加载随机抽一首
                     // 这样文件名里不会再出现 waiting_map_1_1 这种“两个数字”的情况。
-                    bool usePool = variant >= 1 || (variant < 0 && CurrentDepth() > 1);
+                    // 注意：这里**不能**再去看 CurrentDepth()——调用点的世界深度和
+                    // 这里读到的往往不是同一个时刻的值（跳层时甚至是 -1），
+                    // 之前就因为“调用方判定第二层、这里判定第一层”而播成 waiting_map_1。
+                    // 现在完全由调用方用 variant 指定：0 = 第一层，其它（-1/1..）= 随机池。
+                    bool usePool = variant != 0;
                     if (!usePool)
                     {
                         path = Library.ResolveFile(_box, "waiting_map_1", out why);
@@ -1153,6 +1157,7 @@ namespace UCMB
                 {
                     _lastWaitingAt = Time.unscaledTime;
                     _lastWaitingDepth = CurrentDepth();
+                    _waitingPlayedSince = Time.unscaledTime;
                     // 给加载音乐 3 秒独占期：它先响，3 秒后才允许 in_map 接管，
                     // 否则会出现“进入地图音乐先播、随后被加载音乐打断”。
                     _waitingGuardUntil = Time.unscaledTime + 3f;
@@ -1519,6 +1524,8 @@ namespace UCMB
                 {
                     // 加载音乐独占期内不抢：先让 waiting_map 响，再换成 in_map
                     if (WaitingGuardActive) return null;
+                    // 加载界面还在的时候也不能抢（否则加载音乐只响一瞬间）
+                    if (IsLoadingScreenVisible()) return null;
                     DiagInMapAttempt(depth);
                     // 等“第一层窗口”（层标题）出现后再播；地图仍在生成时不播。
                     if (IsBiomeIntroReady())
@@ -1693,11 +1700,9 @@ namespace UCMB
                     // 加载界面刚出现 = 真的开始加载了。用这条边沿驱动“等待地图音乐”，
                     // 不再依赖 StartRun（联机未开主机时 StartRun 会被拦，界面不会出现）。
                     int d = CurrentDepth();
-                    // 第一层固定 waiting_map_1；第二层及以后由 PlayEvent 在随机池里抽
-                    int variant = d <= 1 ? 0 : -1;
                     if (!ShouldSkipWaiting(d))
                     {
-                        PlayEvent(MusicEvent.WaitingMap, variant, "加载界面出现（biomeDepth=" + d + "）");
+                        PlayWaitingForNewLayer("加载界面出现（biomeDepth=" + d + "）");
                     }
                 }
                 if (_lastLoadingVisible && !loading)
@@ -1705,6 +1710,10 @@ namespace UCMB
                     int d = CurrentDepth();
                     _inMapTaken.Remove(d);
                     _inMapFailBackoff = -999f;
+                    _layerEnteredAt = Time.unscaledTime;      // 给“刚受伤”留缓冲
+                    // 上一层残留的战斗状态不要带进新层
+                    _hurtHoldUntil = -999f;
+                    LastDamageTime = -999f;
                     Log.Info("加载界面已关闭：允许 biomeDepth=" + d + " 播放进入地图音乐");
                 }
                 _lastLoadingVisible = loading;
@@ -1904,7 +1913,11 @@ namespace UCMB
                 // 只认“真的挨打/真的被怪盯上”，避免长期高疼痛值或残留辐射读数导致
                 // 没有战斗也在放战斗音乐（例如靠近尸体时的环境音）。
                 string src = null;
-                if (Time.unscaledTime - LastDamageTime < 8f) src = "刚受伤";
+                // 刚进一层（加载界面刚关）时游戏会播一次“受伤音”（落地/世界放置），
+                // 那会把 attack_hurt 误当成战斗打断加载/进图音乐——听感就是
+                // “加载音乐和进图音乐之间多出几段”。这里给 4 秒缓冲。
+                bool justEnteredLayer = Time.unscaledTime - _layerEnteredAt < 4f;
+                if (!justEnteredLayer && Time.unscaledTime - LastDamageTime < 8f) src = "刚受伤";
                 // 泡在液体里：溺水伤害是间歇性的（有时十几秒才掉一次血），
                 // 只靠“刚受伤”窗口会出现“放一段→淡出→过一会又从头放”。
                 // Body.inWater 只要还在液体里就是 true，能保证这一段音乐连续。
@@ -1913,7 +1926,8 @@ namespace UCMB
                     src = "原版威胁音乐(threat=" + PlayerCamera.main.threatMusicTime.ToString("F1") + ")";
                 else if (PainSpikeDetected(b))
                     src = "疼痛骤增(pain=" + b.averagePain.ToString("F1") + ")";
-                else if (WorldGeneration.world.earthquakeIntensity > 0.05f)
+                // 地震：原版强度在 0.05 附近来回抖，阈值太低会让战斗音乐反复淡出/重播
+                else if (WorldGeneration.world.earthquakeIntensity > 0.15f)
                     src = "地震(" + WorldGeneration.world.earthquakeIntensity.ToString("F2") + ")";
                 else if (InLabEscape())
                     src = "实验室逃逸（替代原版警报音乐）";
@@ -1932,6 +1946,9 @@ namespace UCMB
         }
 
         private float _hurtHoldUntil = -999f;
+
+        /// <summary>最近一次“进入新一层/新关卡”的时刻（加载界面关闭或层号变化）。</summary>
+        private float _layerEnteredAt = -999f;
 
         /// <summary>
         /// 地球实验室（大白褂被杀之后）进入逃逸流程：原版会放一段很吵的“警报”音乐，
@@ -1980,9 +1997,36 @@ namespace UCMB
         /// <summary>同一层在短时间内只播一次加载音乐（RegenerateWorld 与层变化检测互斥）。</summary>
         internal bool ShouldSkipWaiting(int depth)
         {
-            // 只挡“同一次切换被两条路径各播一遍”，窗口不宜过长，
-            // 否则快速连续跳层会误判成重复。
+            // 一次“下降/传送”只该有一首加载音乐：
+            // 同一趟里各条路径（加载界面边沿 / RegenerateWorld / 层变化检测）读到的
+            // biomeDepth 基本相同，所以按“同一个 depth + 10 秒内”去重即可。
+            // 跳层回上一层时 depth 会变（例如 1 → -1），能正常再播一次，
+            // 不会被时间窗误吞。
+            if (_lastWaitingDepth == depth && Time.unscaledTime - _waitingPlayedSince < 10f) return true;
             return _lastWaitingDepth == depth && Time.unscaledTime - _lastWaitingAt < 2.5f;
+        }
+
+        /// <summary>本次“加载/传送”流程里是否已经播过加载音乐。</summary>
+        private float _waitingPlayedSince;
+
+        /// <summary>
+        /// 按“即将进入的层”选择加载音乐：
+        /// 从菜单/新开一局（world 还不存在或 depth ≤ 0）→ waiting_map_1；
+        /// 已经在世界里继续下降（depth ≥ 1）→ waiting_map_2..12 随机池。
+        /// 之前用 depth ≤ 1 判断，第二层下降时 depth 还是 1，于是错播了第一层那首。
+        /// </summary>
+        internal void PlayWaitingForNewLayer(string reason)
+        {
+            bool firstLayer = true;
+            try
+            {
+                WorldGeneration w = WorldGeneration.world;
+                firstLayer = w == null || w.biomeDepth <= 0;
+            }
+            catch { }
+            // 显式传 0 / 1：0 = 第一层（waiting_map_1），1 = 从 waiting_map_2 开始的随机池
+            PlayEvent(MusicEvent.WaitingMap, firstLayer ? 0 : 1,
+                reason + (firstLayer ? "（第一层）" : "（第二层及以后）"));
         }
 
         /// <summary>
@@ -2008,7 +2052,7 @@ namespace UCMB
                         _inMapFailBackoff = -999f;
                         if (!ShouldSkipWaiting(d))
                         {
-                            PlayEvent(MusicEvent.WaitingMap, -1, "进入已有世界（biomeDepth=" + d + "）");
+                            PlayWaitingForNewLayer("进入已有世界（biomeDepth=" + d + "）");
                         }
                     }
                     _lastDepth = d;
@@ -2020,9 +2064,10 @@ namespace UCMB
                     // 换层（含指令传送）时允许这一层重新播一次“进入地图音乐”
                     _inMapTaken.Remove(d);
                     _inMapFailBackoff = -999f;
+                    _layerEnteredAt = Time.unscaledTime;          // 换层同样给“刚受伤”缓冲
                     if (!ShouldSkipWaiting(d))
                     {
-                        PlayEvent(MusicEvent.WaitingMap, d <= 1 ? 0 : -1, "层变化（biomeDepth=" + d + "）");
+                        PlayWaitingForNewLayer("层变化（biomeDepth=" + d + "）");
                     }
                     Log.Info("检测到层级变化：" + _lastDepth + " -> " + d);
                 }
@@ -2203,7 +2248,14 @@ namespace UCMB
                 {
                     AudioSource s = drones[i];
                     if (s == null || !s.isPlaying) continue;
-                    bool isVanillaMusic = i == threat || i == TradeDroneIndex || i == EarthquakeDroneIndex;
+                    // 选了音乐盒 = 原版音乐全部让位：droneSources 是 MusicManager 的
+                    // “音乐层”总线（疼痛/濒死/辐射/威胁/交易/地震/层 BGM…都在这里），
+                    // 之前只压了几个下标，剩下的（例如第 5~9 层的中场层）就会漏出来，
+                    // 听起来就是“时不时冒一下原版中场音乐”。
+                    // 真正的环境音（caveAudio / underWaterSource / genPodSource）不在这条总线上，
+                    // 不受影响。
+                    bool isVanillaMusic = !string.IsNullOrEmpty(_box);
+                    if (i == threat || i == TradeDroneIndex || i == EarthquakeDroneIndex) isVanillaMusic = true;
 
                     // 疼痛(0)/濒死(1)/辐射(14) 这几条是“原版情绪音乐”，
                     // 在对应事件下必须让位，否则会与音乐盒叠在一起（受伤时最明显）。
@@ -2217,8 +2269,31 @@ namespace UCMB
 
                     if (isVanillaMusic) s.volume = 0f;
                 }
+
+                DiagDrones(drones);
             }
             catch (Exception ex) { Log.Error("处理原版 drone 音轨失败：", ex); }
+        }
+
+        /// <summary>每 20 秒打印一次 drone 列表，便于核对哪条是漏出来的原版音乐。</summary>
+        private float _nextDroneDiag;
+        private void DiagDrones(List<AudioSource> drones)
+        {
+            if (Time.unscaledTime < _nextDroneDiag) return;
+            _nextDroneDiag = Time.unscaledTime + 20f;
+            if (drones == null) return;
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            for (int i = 0; i < drones.Count; i++)
+            {
+                AudioSource s = drones[i];
+                if (s == null) continue;
+                sb.Append("\n    #").Append(i)
+                  .Append(" play=").Append(s.isPlaying)
+                  .Append(" vol=").Append(s.volume.ToString("F2"))
+                  .Append(" len=").Append(s.clip != null ? s.clip.length.ToString("F1") : "-")
+                  .Append(" clip=").Append(s.clip != null ? s.clip.name : "-");
+            }
+            Log.Info("[DIAG] drone 列表（" + drones.Count + " 条）" + sb.ToString());
         }
 
         /// <summary>
