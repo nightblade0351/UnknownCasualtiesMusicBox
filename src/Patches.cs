@@ -48,6 +48,11 @@ namespace UCMB
             // 它纯粹是音频协程，跳过它不影响玩法。
             Patch(harmony, typeof(MusicManager), "EscapeMusic", "Music_EscapeMusic_Prefix", null);
 
+            // 上升段/猩红之地的原版“爬升音乐”：AscentMusic 自己也 new 一个 AudioSource 循环播放，
+            // 按高度逐段改编音量——就是玩家听到的“时不时冒出来的原版中场音乐”。
+            // IL 确认它只做音频（建音源→按高度调音量→Destroy），跳过不影响玩法。
+            Patch(harmony, typeof(MusicManager), "AscentMusic", "Music_AscentMusic_Prefix", null);
+
             // ---- MP3 播放器 ----
             // 前置必须比 PlaySong 更早生效：Play() 内部顺序是 PlaySong(clip) → Exit()，
             // 只用后置会让 PlaySong 先被当成“未映射原版音乐”挡掉。
@@ -174,7 +179,9 @@ namespace UCMB
 
                 // 指令跳层会重建 WorldGeneration，RegenCount 会被清零；
                 // 此时必须靠 biomeDepth 判断，否则深处也会播“第一层/行动开始”那首。
-                bool shallow = depth <= 1;
+                // 注意用 <= 0：第二层下降时 biomeDepth 还是 1（第一层刚进来时的值），
+                // 用 <=1 会把第二层误判成第一层。
+                bool shallow = depth <= 0;
                 if (shallow)
                 {
                     // 第一层：StartRun 已经播过就跳过（否则会出现两次）；
@@ -182,6 +189,13 @@ namespace UCMB
                     if (p.FirstLoadingPlayed)
                     {
                         Log.Info("RegenerateWorld：第 1 层，加载音乐已由 StartRun 播放，跳过"
+                            + "（biomeDepth=" + depth + "）");
+                        return;
+                    }
+                    // 加载界面刚出现时已经播过一次加载音乐：这里不要再补一遍
+                    if (p.WaitingGuardActive || p.ShouldSkipWaiting(depth))
+                    {
+                        Log.Info("RegenerateWorld：第 1 层，加载音乐刚由“加载界面出现”播过，跳过"
                             + "（biomeDepth=" + depth + "）");
                         return;
                     }
@@ -296,6 +310,17 @@ namespace UCMB
                 }
 
                 int depth = WorldGeneration.world != null ? WorldGeneration.world.biomeDepth : 0;
+
+                // 加载界面还在 / 加载音乐刚起了 3 秒：绝不能这时候把 in_map 顶上来，
+                // 否则“加载音乐”只会响一瞬间就被进图音乐打断
+                //（跳层回上一层时最容易出现：世界已存在，PlayLayerSong 立刻被调用）。
+                if (p.IsLoadingScreenVisible() || p.WaitingGuardActive)
+                {
+                    Log.Throttled("layer_waiting_guard", 5f,
+                        "PlayLayerSong：加载音乐独占期内，暂不播放进入地图音乐（biomeDepth=" + depth + "）");
+                    return false;
+                }
+
                 if (!p.IsInMapTaken(depth))
                 {
                     if (p.PlayEvent(MusicEvent.InMap, 0, "进入地图（biomeDepth=" + depth + "）"))
@@ -370,11 +395,21 @@ namespace UCMB
                 }
                 // 兜底：选音乐盒时，原版“循环层 BGM”一律淡出停止。
                 // 第 10/11 层等特殊场景不走 PlayLayerSong，原版可能残留一首循环 BGM，
-                // 这里按 loop 判定（过场音乐通常 loop=false，不会被误伤）。
-                // 注意：只在“尚未开始淡出”时发起一次，否则每帧重置计时器会导致原版永远淡不完
-                if (src.isPlaying && src.loop && p.Engine != null && p.Engine.VoiceCount > 0
-                    && !p.VanillaFading)
-                    p.FadeOutVanillaMusic();
+                // 兜底：选了音乐盒、且本模组音乐正在放时，原版音乐源上出现的任何
+                // 非白名单音轨（循环的层 BGM、一次性的中场曲、别人模组塞进来的歌）
+                // 一律淡出。只按 loop 判定会漏掉 loop=false 的“中场音乐”。
+                // 注意：只在“尚未开始淡出”时发起一次，否则每帧重置计时器会导致原版永远淡不完。
+                if (src.isPlaying && !p.VanillaFading && p.Engine != null && p.Engine.AnyAudible()
+                    && !string.IsNullOrEmpty(p.MusicBox))
+                {
+                    string cname = src.clip != null ? src.clip.name : string.Empty;
+                    if (!MusicBoxPlugin.IsCutsceneClip(cname))
+                    {
+                        Log.Throttled("vanilla_leak", 10f,
+                            "原版音乐源上出现未接管音轨（" + cname + "），已淡出");
+                        p.FadeOutVanillaMusic();
+                    }
+                }
                 // 原版音乐（战斗/交易主题）走 drone 音轨，不在主 source 上：
                 // 这里把它们压掉，其余环境 drone 只做限幅（保留压低的环境效果）。
                 p.DuckVanillaDrones();
@@ -388,6 +423,25 @@ namespace UCMB
         private static bool _hearDamageWasPlaying;
 
         // ---------------- 实验室逃逸音乐 ----------------
+        private static bool Music_AscentMusic_Prefix()
+        {
+            try
+            {
+                MusicBoxPlugin p = P;
+                if (p == null) return true;
+                if (string.IsNullOrEmpty(p.MusicBox)) return true;   // 游戏默认：保留原版
+                if (p.Mp3Busy) return true;                          // 玩家在放自己的歌
+                Log.Throttled("ascent_music_skip", 10f,
+                    "跳过原版上升段音乐 MusicManager.AscentMusic（会与音乐盒叠加）");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                Log.Error("AscentMusic 前处理异常（放行原版）：", ex);
+                return true;
+            }
+        }
+
         private static bool Music_EscapeMusic_Prefix()
         {
             try
