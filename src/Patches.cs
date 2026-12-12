@@ -399,7 +399,9 @@ namespace UCMB
                 // 非白名单音轨（循环的层 BGM、一次性的中场曲、别人模组塞进来的歌）
                 // 一律淡出。只按 loop 判定会漏掉 loop=false 的“中场音乐”。
                 // 注意：只在“尚未开始淡出”时发起一次，否则每帧重置计时器会导致原版永远淡不完。
-                if (src.isPlaying && !p.VanillaFading && p.Engine != null && p.Engine.AnyAudible()
+                // MP3 播放器占用时同理：主音源上冒出来的原版层曲也要淡掉（玩家的歌不在这里）。
+                if (src.isPlaying && !p.VanillaFading && p.Engine != null
+                    && (p.Engine.AnyAudible() || p.Mp3Busy)
                     && !string.IsNullOrEmpty(p.MusicBox))
                 {
                     string cname = src.clip != null ? src.clip.name : string.Empty;
@@ -413,6 +415,13 @@ namespace UCMB
                 // 原版音乐（战斗/交易主题）走 drone 音轨，不在主 source 上：
                 // 这里把它们压掉，其余环境 drone 只做限幅（保留压低的环境效果）。
                 p.DuckVanillaDrones();
+                p.MutePauseSources();     // 让“暂停压制”也不再依赖 PlayerCamera.Update
+
+                // 兜底驱动：状态机原本只靠 PreRunScript.Update / PlayerCamera.Update 驱动。
+                // 实测有些时段（镜头被禁用、特殊场景）这两个 Update 都不跑，而 MusicManager.Update
+                // 仍在跑——那段时间状态机完全停摆，表现就是“某一层之后所有音乐都不再播放”。
+                // Tick 内部按 Time.frameCount 去重，这里重复调用不会双跑。
+                p.TickFrom("MusicManager.Update（兜底）");
             }
             catch (Exception ex) { Log.Error("MusicManager.Update 后处理异常：", ex); }
         }
