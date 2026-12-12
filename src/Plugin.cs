@@ -15,7 +15,7 @@ namespace UCMB
     {
         public const string PluginGuid = "com.everywhere.unknowncasualties.musicbox";
         public const string PluginName = "UnknownCasualtiesMusicBox";
-        public const string PluginVersion = "1.3.6";
+        public const string PluginVersion = "1.3.7";
         public const string CUCoreGuid = "net.cucorelib";
 
         internal const string ModIdPrefix = "ucmb.";
@@ -458,7 +458,10 @@ namespace UCMB
         {
             try
             {
-                if (_mp3ItemSource != null && _mp3ItemSource.isPlaying) return true;
+                // 必须“真的在出声”才算占用：道具的音源可能一直 isPlaying 但音量为 0
+                // （暂停中/待机），只按 isPlaying 判断会让整个模组永久让位 → 全游戏没音乐。
+                if (_mp3ItemSource != null && _mp3ItemSource.isPlaying && _mp3ItemSource.volume > 0.001f)
+                    return true;
                 if (Time.unscaledTime < _mp3ItemScanAt) return false;
                 // 0.15 秒扫一次：道具是暂停瞬间才刚开始放的，扫太慢会让 suspend 抢在前面响一下
                 _mp3ItemScanAt = Time.unscaledTime + 0.15f;
@@ -467,6 +470,7 @@ namespace UCMB
                 {
                     if (!IsMp3ItemSource(all[i])) continue;
                     if (!all[i].isPlaying) continue;
+                    if (all[i].volume <= 0.001f) continue;      // 静音的不算在放
                     if (_mp3ItemSource != all[i])
                     {
                         _mp3ItemSource = all[i];
@@ -1149,6 +1153,7 @@ namespace UCMB
                 if (ev == MusicEvent.InMap)
                 {
                     MarkInMapTaken(CurrentDepth());
+                    _inMapPlayedAt = Time.unscaledTime;
                     // 进图后的 8 秒独占期：这段刚进地图时异常多（入水、边缘敌人、辐射读数），
                     // 不设保护会被 attack_hurt 反复打断，听起来就是 in_map 被“顶掉”。
                     _inMapGuardUntil = Time.unscaledTime + 8f;
@@ -1218,16 +1223,30 @@ namespace UCMB
         // ===============================================================
         internal void Poll()
         {
+            // 先尝试自愈：音频宿主可能因为场景重载/异常被销毁，一旦 Engine 变 null
+            // 就永远进不来状态机了（表现：某一层之后所有音乐彻底安静）。
+            // 这里把 EnsureHost 放到最前面，并在 Library 丢失时重建。
+            try
+            {
+                EnsureHost();
+                if (Library == null)
+                {
+                    string root = Path.Combine(Path.Combine(Paths.PluginPath, DataFolderName), "data");
+                    Library = new BoxLibrary(root);
+                    Library.Refresh();
+                    Log.Warn("音乐盒库丢失，已重建：" + root);
+                }
+            }
+            catch (Exception ex) { Log.Warn("重建音频宿主失败：" + ex.Message); }
+
             if (Engine == null || Library == null)
             {
-#if SELFTEST
-                DiagBlocked("Engine=" + (Engine == null) + " Library=" + (Library == null));
-#endif
+                Log.Throttled("poll_blocked", 30f,
+                    "[DIAG] 状态机无法运行：Engine=" + (Engine == null) + " Library=" + (Library == null));
                 return;
             }
             try
             {
-                EnsureHost();
                 EnsureMixerGroup();
                 PollSettings();
                 TickPendingEvent();
@@ -1237,11 +1256,24 @@ namespace UCMB
                 TrackWorldEdge();
                 SuppressVanillaMenuMusic();
 
+                // 暂停看门狗：暂停状态位如果因为状态机停摆/异常没被解除，
+                // MutePauseSources 会把所有长音源停在 mute=true，表现就是
+                // “连原版和 MP3 播放器都没声音”。这里强制兜底解除。
+                if (_pauseActive && Time.unscaledTime - _lastPauseSeenAt > 2f)
+                {
+                    Log.Warn("暂停状态残留已超过 2 秒，强制解除（恢复被压制的音源）");
+                    EndSuspend();
+                    ClearPauseSources();
+                }
+
                 // MP3 播放器占用期间：不跑状态机。否则暂停/进图这些事件会把
                 // 玩家的歌当成“原版 BGM”淡出掉（歌被顶掉且再也不会回来）。
                 if (Mp3Busy)
                 {
                     UpdateMp3KeepAlive();
+                    Log.Throttled("mp3_yield", 60f,
+                        "[DIAG] MP3 让位中：菜单曲目=" + (Mp3Clip != null ? Mp3Clip.name : "无")
+                        + " 道具音源=" + (_mp3ItemSource != null ? _mp3ItemSource.gameObject.name : "无"));
                     // MP3 播放器播放期间“只放歌”：连暂停音乐也不播，避免两条音轨叠在一起。
                     if (_currentEvent.HasValue || _currentIsOneShot)
                     {
@@ -1639,6 +1671,7 @@ namespace UCMB
         private List<float> _pauseVolumes;
         private float _pauseRescanAt;
         private bool _pauseActive;
+        private float _lastPauseSeenAt = -999f;
         private float _pauseFade = 1f;
         private bool _lastLoadingVisible;
 
@@ -1726,6 +1759,7 @@ namespace UCMB
             // 只在“这次暂停第一次收集”时打印完整列表，避免抖动时反复刷屏
             CollectPauseSources(_pauseSources == null);
             _pauseActive = true;
+            _lastPauseSeenAt = Time.unscaledTime;
             _pauseFade = 1f;                    // 从当前音量开始淡出，避免硬切
             _pauseRescanAt = Time.unscaledTime + 0.5f;
         }
@@ -1824,6 +1858,7 @@ namespace UCMB
         internal void MutePauseSources()
         {
             if (_pauseSources == null) return;
+            if (_pauseActive) _lastPauseSeenAt = Time.unscaledTime;   // 心跳：还处在暂停中
             float dt = Time.unscaledDeltaTime;
             float target = _pauseActive ? 0f : 1f;
             // 1.2 秒淡出 / 1.2 秒淡入，和音乐盒自身的 1.5 秒交叉过渡接近
@@ -1997,6 +2032,10 @@ namespace UCMB
         /// <summary>同一层在短时间内只播一次加载音乐（RegenerateWorld 与层变化检测互斥）。</summary>
         internal bool ShouldSkipWaiting(int depth)
         {
+            // 已经有“进入地图音乐”响过了，说明这一趟下降已经结束：
+            // 此时再来的加载音乐都是迟到的重复（RegenerateWorld 在图层生成结束后才回调，
+            // 读到的 depth 已经是新层，跟加载界面那次的 depth 对不上，只能靠这条挡）。
+            if (Time.unscaledTime - _inMapPlayedAt < 6f) return true;
             // 一次“下降/传送”只该有一首加载音乐：
             // 同一趟里各条路径（加载界面边沿 / RegenerateWorld / 层变化检测）读到的
             // biomeDepth 基本相同，所以按“同一个 depth + 10 秒内”去重即可。
@@ -2008,6 +2047,7 @@ namespace UCMB
 
         /// <summary>本次“加载/传送”流程里是否已经播过加载音乐。</summary>
         private float _waitingPlayedSince;
+        private float _inMapPlayedAt = -999f;
 
         /// <summary>
         /// 按“即将进入的层”选择加载音乐：
@@ -2233,7 +2273,13 @@ namespace UCMB
         {
             try
             {
-                if (!_currentEvent.HasValue) return;      // 没在播我们的音乐，交给原版自己管
+                // 什么时候才压原版音乐层：
+                //   ① 本模组事件音乐正在放；
+                //   ② 玩家在用 MP3 播放器（原版菜单或联机模组的 mp3play 道具）。
+                // 之前只看 ①，于是“用 MP3 播放器时 _currentEvent 被清空”→ 直接 return，
+                // 原版中场音乐就压不住了（正是这次反馈的现象）。
+                bool busy = _currentEvent.HasValue || Mp3Busy;
+                if (!busy) return;                        // 既没有我们的音乐也没有 MP3：交给原版自己管
                 MusicManager mm = MusicManager.main;
                 PlayerCamera pc = PlayerCamera.main;
                 if (mm == null) return;
