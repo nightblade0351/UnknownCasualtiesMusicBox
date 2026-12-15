@@ -7,12 +7,24 @@
 param(
     [Parameter(Mandatory=$true)][string]$Version,
     [string]$Root   = 'D:\PCUser\git\UnknownCasualtiesMusicBox',
-    [string]$GameData = 'D:\Application\游戏\Casualties Unknown V1.0.2\BepInEx\plugins\UnknownCasualtiesMusicBox\data',
+    [string]$GameData = '',
     [int]$Parts = 6
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+# GameData 未指定时：自动选 D:\Application\*\Casualties Unknown V* 中版本号最高的那个
+if (-not $GameData) {
+    $hit = @(Get-ChildItem 'D:\Application' -Directory -ErrorAction SilentlyContinue |
+        ForEach-Object { Get-ChildItem $_.FullName -Directory -Filter 'Casualties Unknown V*' -ErrorAction SilentlyContinue }) |
+        Where-Object { Test-Path (Join-Path $_.FullName 'CasualtiesUnknown_Data\Managed') } |
+        Sort-Object @{ Expression = { $_.Name -replace '[^\d\.]', '' }; Descending = $true } |
+        Select-Object -First 1
+    if (-not $hit) { throw "找不到游戏目录，请用 -GameData 指定 data 目录" }
+    $GameData = Join-Path $hit.FullName 'BepInEx\plugins\UnknownCasualtiesMusicBox\data'
+    Write-Host ("GameData = " + $GameData)
+}
 
 $dist = Join-Path $Root 'dist'
 $obj  = Join-Path $Root 'obj'
@@ -122,6 +134,20 @@ else {
     }
     Write-Host "自动分组"
 }
+
+# 上一版没有的新音乐盒（例如后来新增的）→ 补进最后一个分卷，避免漏打包
+try {
+    $assigned = @()
+    foreach ($k in $groups.Keys) { $assigned += $groups[$k] }
+    $current = @(Get-ChildItem -LiteralPath $GameData -Directory | ForEach-Object { $_.Name })
+    $missingBoxes = @($current | Where-Object { $assigned -notcontains $_ })
+    if ($missingBoxes.Count -gt 0) {
+        $lastKey = ($groups.Keys | Sort-Object)[-1]
+        $groups[$lastKey] = @($groups[$lastKey]) + $missingBoxes
+        Write-Host ("新增音乐盒并入 part" + $lastKey + "：" + ($missingBoxes -join ', '))
+    }
+}
+catch { Write-Host ("补漏分组失败（忽略）：" + $_.Exception.Message) }
 
 $packNote = Join-Path $obj 'musicpack_133.txt'
 Set-Content -LiteralPath $packNote -Encoding UTF8 -Value @"
