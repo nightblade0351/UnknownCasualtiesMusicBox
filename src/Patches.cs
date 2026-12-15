@@ -487,7 +487,7 @@ namespace UCMB
                 AudioSource src = _hearDamageSourceField.GetValue(__instance) as AudioSource;
                 if (src == null) return;
                 bool playing = src.isPlaying;
-                if (playing && !_hearDamageWasPlaying) p.LastDamageTime = Time.unscaledTime;
+                if (playing && !_hearDamageWasPlaying) p.NoteDamage();
                 _hearDamageWasPlaying = playing;
             }
             catch (Exception ex) { Log.Error("受伤音后处理异常：", ex); }
