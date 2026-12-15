@@ -299,12 +299,47 @@ namespace UCMB
             int idx = 0;
             if (hits.Count > 1)
             {
-                idx = UnityEngine.Random.Range(0, hits.Count);
-                Log.Info("加载音乐随机池：" + string.Join(" / ", bases.ToArray())
+                // 随机池：真随机，但排除“最近刚放过的”，避免连续两首一样；
+                // 不用“不放回抽签袋”是因为池子只有 3 首时，一轮必然 2/3/4 各一次，
+                // 听感上像固定顺序循环，反而更像随机。
+                idx = DrawNoRepeat(boxName + "|" + prefix, bases);
+                Log.Info("加载音乐随机池（随机）：" + string.Join(" / ", bases.ToArray())
                     + " → 选中 " + Path.GetFileName(hits[idx]));
             }
             pickedBase = bases[idx];
             return hits[idx];
+        }
+
+        // ---- 随机池：真随机 + 最近不重复 ----
+        private readonly Dictionary<string, List<string>> _recentPick = new Dictionary<string, List<string>>();
+
+        /// <summary>随机抽一首，排除最近刚放过的（最多排除 2 首，池子 1 首时不排除）。</summary>
+        private int DrawNoRepeat(string key, List<string> bases)
+        {
+            if (bases.Count <= 1) return 0;
+            List<string> recent;
+            if (!_recentPick.TryGetValue(key, out recent) || recent == null)
+            {
+                recent = new List<string>();
+                _recentPick[key] = recent;
+            }
+            // 池子小的时候只排除 1 首，池子 >=4 时排除 2 首
+            int avoid = bases.Count >= 4 ? 2 : 1;
+            List<int> pool = new List<int>();
+            for (int i = 0; i < bases.Count; i++)
+            {
+                bool skip = false;
+                for (int r = 0; r < avoid && r < recent.Count; r++)
+                {
+                    if (recent[recent.Count - 1 - r] == bases[i]) { skip = true; break; }
+                }
+                if (!skip) pool.Add(i);
+            }
+            if (pool.Count == 0) for (int i = 0; i < bases.Count; i++) pool.Add(i);
+            int idx = pool[UnityEngine.Random.Range(0, pool.Count)];
+            recent.Add(bases[idx]);
+            while (recent.Count > 2) recent.RemoveAt(0);
+            return idx;
         }
 
         public void LogMissingOnce(string boxName, string fileBaseName, string reason)
