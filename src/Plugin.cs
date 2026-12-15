@@ -15,7 +15,7 @@ namespace UCMB
     {
         public const string PluginGuid = "com.everywhere.unknowncasualties.musicbox";
         public const string PluginName = "UnknownCasualtiesMusicBox";
-        public const string PluginVersion = "1.3.7";
+        public const string PluginVersion = "1.3.8";
         public const string CUCoreGuid = "net.cucorelib";
 
         internal const string ModIdPrefix = "ucmb.";
@@ -620,6 +620,7 @@ namespace UCMB
             Log.Info("启动状态：cfg 音乐盒=“" + (_cfgBox == null ? "?" : _cfgBox.Value) + "”"
                 + "，运行时音乐盒=“" + (_box ?? "游戏默认") + "”"
                 + "，扫描到 " + (Library == null ? 0 : Library.Boxes.Count) + " 个音乐盒");
+            ProbeMusicBox("启动");
 
 #if SELFTEST
             try { SelfTest.Install(_harmony); }
@@ -765,7 +766,58 @@ namespace UCMB
 
             // 立刻重播，不等下一帧轮询：用户点完马上就能听到结果
             LogBoxCoverage(boxName);
+            ProbeMusicBox("切换");
             ForceReplayNow("设置变更（立即重播）");
+        }
+
+        private float _nextBoxProbeAt;
+
+        /// <summary>
+        /// 音乐盒探针：把“配置里写的是什么 / 运行时用的什么 / 磁盘上有没有这个文件夹 /
+        /// 哪些事件文件可用”打成一行日志，方便确认玩家到底选中的是哪个音乐盒。
+        /// </summary>
+        internal void ProbeMusicBox(string reason)
+        {
+            try
+            {
+                string cfg = _cfgBox != null ? _cfgBox.Value : "(null)";
+                bool exists = Library != null && !string.IsNullOrEmpty(_box) && Library.HasBox(_box);
+                string detail;
+                if (Library == null)
+                {
+                    detail = "音乐盒库未初始化";
+                }
+                else if (string.IsNullOrEmpty(_box))
+                {
+                    detail = "未选择（游戏默认）";
+                }
+                else if (!exists)
+                {
+                    detail = "文件夹不存在！";
+                }
+                else
+                {
+                    List<string> missing = new List<string>();
+                    int ok = 0;
+                    for (int i = 0; i < EventDef.All.Length; i++)
+                    {
+                        EventDef def = EventDef.All[i];
+                        string why;
+                        if (Library.ResolveFile(_box, def.Files[0], out why) != null) ok++;
+                        else missing.Add(def.Files[0]);
+                    }
+                    detail = "事件 " + ok + "/" + EventDef.All.Length
+                        + (missing.Count > 0 ? "，缺：" + string.Join(",", missing.ToArray()) : "");
+                }
+                Log.Info("[探针] 音乐盒@" + reason
+                    + "：配置=\"" + cfg + "\""
+                    + " 运行时=\"" + (_box ?? "游戏默认") + "\""
+                    + " 磁盘存在=" + exists
+                    + " | " + detail
+                    + " | 当前事件=" + (_currentEvent.HasValue ? _currentEvent.Value.ToString() : "无")
+                    + " 引擎声部=" + (Engine == null ? -1 : Engine.VoiceCount));
+            }
+            catch (Exception ex) { Log.Warn("音乐盒探针失败：" + ex.Message); }
         }
 
         /// <summary>切换音乐盒时打印一次文件覆盖情况，缺哪个事件一眼可见。</summary>
@@ -1163,6 +1215,7 @@ namespace UCMB
                     _lastWaitingAt = Time.unscaledTime;
                     _lastWaitingDepth = CurrentDepth();
                     _waitingPlayedSince = Time.unscaledTime;
+                    _waitingPlayedThisLoad = true;
                     // 给加载音乐 3 秒独占期：它先响，3 秒后才允许 in_map 接管，
                     // 否则会出现“进入地图音乐先播、随后被加载音乐打断”。
                     _waitingGuardUntil = Time.unscaledTime + 3f;
@@ -1255,6 +1308,13 @@ namespace UCMB
                 TrackLoadingEdge();
                 TrackWorldEdge();
                 SuppressVanillaMenuMusic();
+
+                // 定时探针：每 3 分钟打一行“现在到底在用哪个音乐盒”，方便事后核对
+                if (Time.unscaledTime >= _nextBoxProbeAt)
+                {
+                    _nextBoxProbeAt = Time.unscaledTime + 180f;
+                    ProbeMusicBox("定时");
+                }
 
                 // 暂停看门狗：暂停状态位如果因为状态机停摆/异常没被解除，
                 // MutePauseSources 会把所有长音源停在 mute=true，表现就是
@@ -1558,6 +1618,8 @@ namespace UCMB
                     if (WaitingGuardActive) return null;
                     // 加载界面还在的时候也不能抢（否则加载音乐只响一瞬间）
                     if (IsLoadingScreenVisible()) return null;
+                    // 刚刚已经播过 in_map（同一次进图）：别再播第二遍
+                    if (Time.unscaledTime - _inMapPlayedAt < 8f) return null;
                     DiagInMapAttempt(depth);
                     // 等“第一层窗口”（层标题）出现后再播；地图仍在生成时不播。
                     if (IsBiomeIntroReady())
@@ -1710,6 +1772,7 @@ namespace UCMB
                 _lastDepth = -1;
                 _pauseActive = false;
                 _lastMenuState = null;
+                _waitingPlayedThisLoad = false;
                 PreRunScript pr = PreRunScript.instance;
                 if (pr != null && pr.menuSource != null && pr.menuSource.isPlaying) pr.menuSource.Stop();
                 _lastInWorld = false;
@@ -1730,6 +1793,13 @@ namespace UCMB
                 bool loading = IsLoadingScreenVisible();
                 if (!_lastLoadingVisible && loading)
                 {
+                    // 新的加载界面出现 = 新的一趟加载：解锁“已播过加载音乐”标记
+                    _waitingPlayedThisLoad = false;
+                    // 同时清掉上一趟的 in_map 记录：上一层的 in_map 还在响时就用指令 skipplayer
+                    // 跳层，这 6 秒的 in_map 保护期会把新一层的加载音乐挡掉。
+                    // 加载界面重新出现就说明这是全新一趟，允许正常播 waiting_map / in_map。
+                    _inMapPlayedAt = -999f;
+                    _inMapTaken.Clear();
                     // 加载界面刚出现 = 真的开始加载了。用这条边沿驱动“等待地图音乐”，
                     // 不再依赖 StartRun（联机未开主机时 StartRun 会被拦，界面不会出现）。
                     int d = CurrentDepth();
@@ -1741,13 +1811,24 @@ namespace UCMB
                 if (_lastLoadingVisible && !loading)
                 {
                     int d = CurrentDepth();
-                    _inMapTaken.Remove(d);
+                    // 加载界面关闭时“清标记”是为了允许这一层播一次进入地图音乐；
+                    // 但如果 in_map 已经先播过了（PlayLayerSong 比加载界面关得早），
+                    // 这里再清掉标记就会让状态机 12 秒后再播第二遍
+                    // —— 第 10 层“进图音乐响两次”就是这么来的。
+                    if (Time.unscaledTime - _inMapPlayedAt < 6f)
+                    {
+                        Log.Info("加载界面已关闭：本层进入地图音乐刚播过，保留标记（biomeDepth=" + d + "）");
+                    }
+                    else
+                    {
+                        _inMapTaken.Remove(d);
+                        Log.Info("加载界面已关闭：允许 biomeDepth=" + d + " 播放进入地图音乐");
+                    }
                     _inMapFailBackoff = -999f;
                     _layerEnteredAt = Time.unscaledTime;      // 给“刚受伤”留缓冲
                     // 上一层残留的战斗状态不要带进新层
                     _hurtHoldUntil = -999f;
                     LastDamageTime = -999f;
-                    Log.Info("加载界面已关闭：允许 biomeDepth=" + d + " 播放进入地图音乐");
                 }
                 _lastLoadingVisible = loading;
             }
@@ -1948,15 +2029,28 @@ namespace UCMB
                 // 只认“真的挨打/真的被怪盯上”，避免长期高疼痛值或残留辐射读数导致
                 // 没有战斗也在放战斗音乐（例如靠近尸体时的环境音）。
                 string src = null;
+                // 离开液体：只保留一小段余音（2.5 秒），既不会“一出来就断”，
+                // 也不会像之前那样被 8 秒受伤窗口拖十几秒。
+                // “泡在液体里”的判定：
+                //   inWater 只有头浸没时才是 true（玩家反馈：只泡到身体不算）；
+                //   之前用 wetness 上升判断，结果第 7 层“多雨”环境也会一直涨 wetness，
+                //   导致音乐一直响。现在改成直接查流体网格 FluidManager.GetLiquid(世界坐标)，
+                //   下雨不会再误判。
+                bool inLiquid = b.inWater || InLiquidAt(b);
+                if (_wasInWater && !inLiquid) _hurtHoldUntil = Time.unscaledTime + 2.5f;
+                _wasInWater = inLiquid;
                 // 刚进一层（加载界面刚关）时游戏会播一次“受伤音”（落地/世界放置），
                 // 那会把 attack_hurt 误当成战斗打断加载/进图音乐——听感就是
                 // “加载音乐和进图音乐之间多出几段”。这里给 4 秒缓冲。
                 bool justEnteredLayer = Time.unscaledTime - _layerEnteredAt < 4f;
-                if (!justEnteredLayer && Time.unscaledTime - LastDamageTime < 8f) src = "刚受伤";
+                // 离开液体后，溺水造成的“刚受伤”不该再顶 8 秒（否则水里的音乐拖很久）。
+                // _lastDamageInWater 记录最近一次受伤是不是在液体里发生的。
+                bool damageWasInWater = _lastDamageInWater && !inLiquid;
+                if (!justEnteredLayer && !damageWasInWater && Time.unscaledTime - LastDamageTime < 8f) src = "刚受伤";
                 // 泡在液体里：溺水伤害是间歇性的（有时十几秒才掉一次血），
                 // 只靠“刚受伤”窗口会出现“放一段→淡出→过一会又从头放”。
                 // Body.inWater 只要还在液体里就是 true，能保证这一段音乐连续。
-                else if (b.inWater) src = "在液体中";
+                else if (inLiquid) src = "在液体中";
                 else if (PlayerCamera.main != null && PlayerCamera.main.threatMusicTime > 0f)
                     src = "原版威胁音乐(threat=" + PlayerCamera.main.threatMusicTime.ToString("F1") + ")";
                 else if (PainSpikeDetected(b))
@@ -1981,6 +2075,43 @@ namespace UCMB
         }
 
         private float _hurtHoldUntil = -999f;
+
+        /// <summary>最近一次受伤是否发生在液体里（溺水）。离开液体后不再算“刚受伤”。</summary>
+        private bool _lastDamageInWater;
+        private bool _wasInWater;
+        private float _lastWetness;
+
+        /// <summary>
+        /// 身体是否真的泡在液体里：直接查 FluidManager 的流体网格（按世界坐标）。
+        /// 检查身体中心与脚下一小段，保证“只泡到下半身”也能识别；
+        /// 下雨只是涨 wetness，流体网格里没有液体，不会误判。
+        /// </summary>
+        private static bool InLiquidAt(Body b)
+        {
+            try
+            {
+                if (b == null) return false;
+                FluidManager fm = FluidManager.main;
+                if (fm == null) return false;
+                Vector2 p = b.transform.position;
+                if (fm.GetLiquid(p) > 0) return true;
+                if (fm.GetLiquid(p + new Vector2(0f, -0.5f)) > 0) return true;
+                return false;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>由 HearDamageSound 后置补丁调用：记录受伤时间，并区分是不是液体里的溺水伤害。</summary>
+        internal void NoteDamage()
+        {
+            LastDamageTime = Time.unscaledTime;
+            try
+            {
+                Body b = LocalBody();
+                _lastDamageInWater = b != null && (b.inWater || InLiquidAt(b));
+            }
+            catch { _lastDamageInWater = false; }
+        }
 
         /// <summary>最近一次“进入新一层/新关卡”的时刻（加载界面关闭或层号变化）。</summary>
         private float _layerEnteredAt = -999f;
@@ -2036,16 +2167,22 @@ namespace UCMB
             // 此时再来的加载音乐都是迟到的重复（RegenerateWorld 在图层生成结束后才回调，
             // 读到的 depth 已经是新层，跟加载界面那次的 depth 对不上，只能靠这条挡）。
             if (Time.unscaledTime - _inMapPlayedAt < 6f) return true;
-            // 一次“下降/传送”只该有一首加载音乐：
-            // 同一趟里各条路径（加载界面边沿 / RegenerateWorld / 层变化检测）读到的
-            // biomeDepth 基本相同，所以按“同一个 depth + 10 秒内”去重即可。
-            // 跳层回上一层时 depth 会变（例如 1 → -1），能正常再播一次，
-            // 不会被时间窗误吞。
-            if (_lastWaitingDepth == depth && Time.unscaledTime - _waitingPlayedSince < 10f) return true;
-            return _lastWaitingDepth == depth && Time.unscaledTime - _lastWaitingAt < 2.5f;
+            // 一趟下降只播一次加载音乐。
+            // 注意不能按 depth 去重：同一趟下降里各条路径读到的 biomeDepth 会变
+            //（RegenerateWorld 用旧层深度、层变化检测用新层深度），
+            // 实测第 5 层就被播了两首（waiting_map_4 然后 waiting_map_3）。
+            // 改成“本次加载是否已播过”的状态位：新的加载界面出现（上升沿）才重置，
+            // 30 秒超时兜底（纯传送类跳层没有加载界面时也能恢复）。
+            if (_waitingPlayedThisLoad)
+            {
+                if (Time.unscaledTime - _waitingPlayedSince < 30f) return true;
+                _waitingPlayedThisLoad = false;
+            }
+            return false;
         }
 
         /// <summary>本次“加载/传送”流程里是否已经播过加载音乐。</summary>
+        private bool _waitingPlayedThisLoad;
         private float _waitingPlayedSince;
         private float _inMapPlayedAt = -999f;
 
