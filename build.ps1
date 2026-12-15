@@ -7,11 +7,13 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 if (-not $GameDir) {
-    # 自动在 D:\Application 下寻找 Casualties Unknown V1.0.2（避免脚本内出现中文路径导致编码问题）
-    $hit = Get-ChildItem 'D:\Application' -Directory -ErrorAction SilentlyContinue |
-        ForEach-Object { Join-Path $_.FullName 'Casualties Unknown V1.0.2' } |
-        Where-Object { Test-Path (Join-Path $_ 'CasualtiesUnknown_Data\Managed') } |
-        Select-Object -First 1
+    # 自动在 D:\Application 下寻找 Casualties Unknown（支持 V1.0.2 / V1.1.0 等多版本，
+    # 取版本号最高的那个；避免脚本内写死中文路径导致编码问题）
+    $hit = @(Get-ChildItem 'D:\Application' -Directory -ErrorAction SilentlyContinue |
+        ForEach-Object { Get-ChildItem $_.FullName -Directory -Filter 'Casualties Unknown V*' -ErrorAction SilentlyContinue }) |
+        Where-Object { Test-Path (Join-Path $_.FullName 'CasualtiesUnknown_Data\Managed') } |
+        Sort-Object @{ Expression = { $_.Name -replace '[^\d\.]', '' }; Descending = $true } |
+        Select-Object -First 1 -ExpandProperty FullName
     if (-not $hit) { throw "game folder not found; pass -GameDir explicitly" }
     $GameDir = $hit
 }
