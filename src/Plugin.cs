@@ -15,7 +15,7 @@ namespace UCMB
     {
         public const string PluginGuid = "com.everywhere.unknowncasualties.musicbox";
         public const string PluginName = "UnknownCasualtiesMusicBox";
-        public const string PluginVersion = "1.3.8";
+        public const string PluginVersion = "1.3.9";
         public const string CUCoreGuid = "net.cucorelib";
 
         internal const string ModIdPrefix = "ucmb.";
@@ -1222,6 +1222,16 @@ namespace UCMB
                 }
                 if (ev == MusicEvent.Suspend) OnEnterSuspend();
 
+                // 结局 / MVP 一响，就把“战斗态”清掉：
+                // 击杀长老后放 final_result_2，播完还会因为 8 秒内的“刚受伤”重新接回战斗音乐。
+                // 这里把旧的受伤时间戳和退出保持都作废；如果之后真的又被打，会重新计时正常播。
+                if (ev == MusicEvent.Result1 || ev == MusicEvent.Result2 || ev == MusicEvent.Result3)
+                {
+                    LastDamageTime = -999f;
+                    _hurtHoldUntil = -999f;
+                    _lastDamageInWater = false;
+                }
+
                 // 世界内接管：原版音乐 3 秒淡出后停止（不硬切），避免与原版层 BGM 叠加。
                 // MP3 播放器占用时绝不淡出原版音源——那正是玩家自己的歌。
                 if (InWorld() && !Mp3Busy) FadeOutVanillaMusic();
@@ -1793,13 +1803,19 @@ namespace UCMB
                 bool loading = IsLoadingScreenVisible();
                 if (!_lastLoadingVisible && loading)
                 {
-                    // 新的加载界面出现 = 新的一趟加载：解锁“已播过加载音乐”标记
-                    _waitingPlayedThisLoad = false;
-                    // 同时清掉上一趟的 in_map 记录：上一层的 in_map 还在响时就用指令 skipplayer
-                    // 跳层，这 6 秒的 in_map 保护期会把新一层的加载音乐挡掉。
-                    // 加载界面重新出现就说明这是全新一趟，允许正常播 waiting_map / in_map。
-                    _inMapPlayedAt = -999f;
-                    _inMapTaken.Clear();
+                    // 只有“离上次播加载音乐已经过去一会儿”才当成新的一趟。
+                    // 否则同一趟下降里 RegenerateWorld / 层变化 刚播过 waiting_map，
+                    // 加载界面才刚冒出来（上升沿）就又把标记清掉 → 同一趟连播两首
+                    //（waiting_map_6 和 waiting_map_5 这种成对出现就是这么来的）。
+                    if (Time.unscaledTime - _lastWaitingAt > 3.5f)
+                    {
+                        // 新的加载界面出现 = 新的一趟加载：解锁“已播过加载音乐”标记
+                        _waitingPlayedThisLoad = false;
+                        // 同时清掉上一趟的 in_map 记录：上一层的 in_map 还在响时就用指令 skipplayer
+                        // 跳层，这 6 秒的 in_map 保护期会把新一层的加载音乐挡掉。
+                        _inMapPlayedAt = -999f;
+                        _inMapTaken.Clear();
+                    }
                     // 加载界面刚出现 = 真的开始加载了。用这条边沿驱动“等待地图音乐”，
                     // 不再依赖 StartRun（联机未开主机时 StartRun 会被拦，界面不会出现）。
                     int d = CurrentDepth();
@@ -2083,8 +2099,9 @@ namespace UCMB
 
         /// <summary>
         /// 身体是否真的泡在液体里：直接查 FluidManager 的流体网格（按世界坐标）。
-        /// 检查身体中心与脚下一小段，保证“只泡到下半身”也能识别；
-        /// 下雨只是涨 wetness，流体网格里没有液体，不会误判。
+        /// 用躯干（DownTorso）所在格有没有液体来判断——水淹到腰/腿才算“泡在液体里”；
+        /// 之前还额外检查了脚下一小格，结果浅水坑/薄积水层也会触发（第 9 层战斗音乐一直响）。
+        /// 头浸没的情况由原生 Body.inWater 覆盖。
         /// </summary>
         private static bool InLiquidAt(Body b)
         {
@@ -2093,13 +2110,33 @@ namespace UCMB
                 if (b == null) return false;
                 FluidManager fm = FluidManager.main;
                 if (fm == null) return false;
-                Vector2 p = b.transform.position;
-                if (fm.GetLiquid(p) > 0) return true;
-                if (fm.GetLiquid(p + new Vector2(0f, -0.5f)) > 0) return true;
+                Limb[] limbs = null;
+                try
+                {
+                    if (_bodyLimbsField == null) _bodyLimbsField = AccessTools.Field(typeof(Body), "limbs");
+                    if (_bodyLimbsField != null) limbs = _bodyLimbsField.GetValue(b) as Limb[];
+                }
+                catch { }
+                bool torso = false, feet = false;
+                if (limbs != null && limbs.Length > 2 && limbs[2] != null)
+                {
+                    torso = fm.GetLiquid(limbs[2].transform.position) > 0;
+                }
+                if (limbs != null && limbs.Length > 6 && limbs[6] != null)
+                {
+                    feet = fm.GetLiquid(limbs[6].transform.position) > 0;
+                }
+                if (torso)
+                {
+                    Log.Throttled("liquid_diag", 10f, "液体判定：躯干在液体中（inWater=" + b.inWater + " 脚=" + feet + "）");
+                    return true;
+                }
                 return false;
             }
             catch { return false; }
         }
+
+        private static FieldInfo _bodyLimbsField;
 
         /// <summary>由 HearDamageSound 后置补丁调用：记录受伤时间，并区分是不是液体里的溺水伤害。</summary>
         internal void NoteDamage()
