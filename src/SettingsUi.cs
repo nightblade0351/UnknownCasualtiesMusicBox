@@ -210,8 +210,21 @@ namespace UCMB
 
         private static void Reg(string id, string text)
         {
-            try { LocaleRegistry.Register(LocaleRegistry.LocaleCategory.Other, LocPrefix + id, text); }
+            string key = LocPrefix + id;
+            _localeText[key] = text;
+            try { LocaleRegistry.Register(LocaleRegistry.LocaleCategory.Other, key, text); }
             catch { }
+        }
+
+        // 自己的一份文案表：CUCoreLib 的本地化注入如果失效（例如 1.2 在语言加载时清空字典），
+        // 由 Patches 里的 Locale.GetString 后置补丁直接兜底返回。
+        private static readonly Dictionary<string, string> _localeText =
+            new Dictionary<string, string>(StringComparer.Ordinal);
+
+        internal static string LookupLocaleText(string key)
+        {
+            string t;
+            return _localeText.TryGetValue(key, out t) ? t : null;
         }
 
         // ---------------------------------------------------------------
@@ -561,6 +574,10 @@ namespace UCMB
 
         internal static void Tick()
         {
+            // 周期性地重注册本地化：CUCoreLib 1.2（随游戏 V1.1.0 更新）在某些时机
+            // 会重建/清空 LocaleRegistry 的自定义字典，导致设置项标题显示成
+            // gamesetucmb.box 这种原始键名。这里每 3 秒补登记一次（只是写字典，开销可忽略）。
+            RefreshLocalePeriodic();
             if (_scrollTopFrames < 0) return;
             _scrollTopFrames--;
             if (_scrollTopFrames > 0) return;
@@ -579,6 +596,17 @@ namespace UCMB
                 }
             }
             catch (Exception ex) { Log.Warn("设置列表滚动复位失败：" + ex.Message); }
+        }
+
+        private static float _nextLocaleRefresh;
+
+        internal static void RefreshLocalePeriodic()
+        {
+            if (Time.unscaledTime < _nextLocaleRefresh) return;
+            _nextLocaleRefresh = Time.unscaledTime + 3f;
+            MusicBoxPlugin p = MusicBoxPlugin.Instance;
+            if (p == null) return;
+            RegisterLocale(p);
         }
 
         private static MusicEvent? EventOfVolumeId(string id)
