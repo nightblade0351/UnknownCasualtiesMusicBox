@@ -69,6 +69,24 @@ namespace UCMB
             Patch(harmony, typeof(SettingsMenu), "SelectTab", null, "SettingsMenu_SelectTab_Postfix",
                 new Type[] { typeof(Setting.SettingCategory) });
             Patch(harmony, typeof(SettingsMenu), "Close", "SettingsMenu_Close_Prefix", null);
+
+            // 本地化兜底：游戏 V1.1.0 / CUCoreLib 1.2 下，有些时机设置项标题会显示成
+            // 原始键名（gamesetucmb.box 之类）。这里在 Locale.GetString 之后检查，
+            // 若返回的还是键名本身，就用我们自己的文案表兜底。
+            Patch(harmony, typeof(Locale), "GetString", null, "Locale_GetString_Postfix",
+                new Type[] { typeof(string), typeof(int) });
+        }
+
+        private static void Locale_GetString_Postfix(string __0, ref string __result)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(__0)) return;
+                if (__result != null && __result != __0) return;   // 已经正常翻译
+                string t = SettingsUi.LookupLocaleText(__0);
+                if (t != null) __result = t;
+            }
+            catch { }
         }
 
         private static void Patch(Harmony harmony, Type type, string method, string prefix, string postfix, Type[] args = null)
